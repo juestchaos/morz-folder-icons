@@ -457,13 +457,22 @@ let lastWritten = '';               // 本插件最近一次写进库文件的�
 /* ---------------- 多库隔离 ----------------
  * 宿主的 ctx.storage 只按「插件 id」隔离，不区分笔记库。若 E:\test 和 D:\test 里都有
  * projects/ 这种同名目录，扁平存一份配置就会互相串用——在 A 库设的图标跑到 B 库去。
- * 所以落盘改成按库分区：byWs[库标识] = { folders, rules }，cfg 始终指向「当前库」那一份。
- * 库标识来源优先级：宿主给的文件树行 workspaceId > 右键目标 workspaceId > 上次用的库。
+ * v4 起按「稳定库 id」分区：byVault[稳定 id] = { folders, rules, aliases }。
+ * 库根目录会变、路径会改名，所以 workspaceId / 路径只进 aliases，不再当主键；
+ * 识别不到时用 ctx.workspace.list() 的稳定 id 兜底，再退回 default。
+ * cfg 始终指向「当前库」那一份；recent 放在顶层跨库共用。
  */
-let byWs = {};                      // { wsKey: { folders, rules } }
+const CONFIG_V = 4;
+const RECENT_MAX = 12;
+let byVault = {};                   // { 稳定库id: { folders, rules, aliases } }
 let currentWs = 'default';
-let cfg = { folders: {}, rules: [] };   // 与 byWs[currentWs] 同一个对象，后者改动即时可见
+let cfg = { folders: {}, rules: [], aliases: [] };   // 与 byVault[currentWs] 同一个对象
 let legacyPending = false;          // 升级前的扁平配置，等认出真实库时整份搬过去
+let wsList = [];                    // ctx.workspace.list() 缓存（decorate 必须同步）
+let wsListBusy = false;             // workspace.list() 正在后台刷新
+let wsListTryAt = 0;                // 上次因认不出库标识而触发刷新的时间（限流）
+let recent = [];                    // 最近使用过的图标（跨库共用、去重置顶、最多 12 个）
+let scopeMigrated = false;          // 迁移旧规则时是否补过 scope 默认值
 let wsDiag = { entryWs: null };     // entry 是否带 workspaceId：null 未知 / true 有 / false 没有
 let wsRepaint = false;              // 装饰过程中途切了库，需要补一次重绘
 let ui = {
@@ -476,7 +485,7 @@ let activeContainer = null;         // 主区域视图容器
 let gridTeardown = null;            // 上一份图标网格的滚动监听清理函数
 let gridOwner = null;               // 这套监听挂在哪块容器上，浮层关闭时据此回收
 let viewTab = 'icons';
-let target = { path: '', name: '' };
+let target = { path: '', name: '', kind: '' };
 let queryTxt = '';
 let regexCache = new Map();
 let idxLower = new Map();           // 小写路径 -> 真实 key，保证大小写兜底也是 O(1)
@@ -567,81 +576,486 @@ function wsKeyOf(v) {
   return s || 'default';
 }
 
+function isObj(v) {
+  return !!v && typeof v === 'object' && !Array.isArray(v);
+}
+
+function newPart() {
+  return { folders: {}, rules: [], aliases: [] };
+}
+
+/** 生成稳定库 id（库内文件模式下直接写进 .folder-icons.json，跟着库走） */
+function newVaultId() {
+  try {
+    if (typeof crypto !== 'undefined' && crypto && typeof crypto.randomUUID === 'function') {
+      return crypto.randomUUID();
+    }
+  } catch (e) { /* 落到下面的兜底 */ }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === 'x' ? r : ((r & 0x3) | 0x8);
+    return v.toString(16);
+  });
+}
+
+function isUuid(v) {
+  return typeof v === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(v);
+}
+
+/** 别名比较口径：路径分隔符/首尾斜杠归一，大小写不敏感 */
+function foldAlias(v) {
+  return normPath(String(v || '').trim()).toLowerCase();
+}
+
+function addAlias(part, raw) {
+  if (!part || typeof raw !== 'string') return false;
+  const s = raw.trim();
+  if (!s || s === 'default') return false;
+  if (!Array.isArray(part.aliases)) part.aliases = [];
+  if (part.aliases.indexOf(s) !== -1) return false;
+  part.aliases.push(s);
+  return true;
+}
+
+function setAliases(part, list) {
+  part.aliases = [];
+  const arr = Array.isArray(list) ? list : [];
+  for (let i = 0; i < arr.length; i++) {
+    if (typeof arr[i] === 'string') addAlias(part, arr[i]);
+  }
+  return part.aliases;
+}
+
+/** workspaceId / 路径 → 已登记的稳定库 id；认不出返回空串 */
+function findVaultKey(raw) {
+  const s = wsKeyOf(raw);
+  if (byVault[s]) return s;
+  const keys = Object.keys(byVault);
+  for (let i = 0; i < keys.length; i++) {
+    const p = byVault[keys[i]];
+    if (p && Array.isArray(p.aliases) && p.aliases.indexOf(s) !== -1) return keys[i];
+  }
+  const f = foldAlias(s);
+  for (let i = 0; i < keys.length; i++) {
+    if (foldAlias(keys[i]) === f) return keys[i];
+  }
+  for (let i = 0; i < keys.length; i++) {
+    const p = byVault[keys[i]];
+    if (!p || !Array.isArray(p.aliases)) continue;
+    for (let j = 0; j < p.aliases.length; j++) {
+      if (foldAlias(p.aliases[j]) === f) return keys[i];
+    }
+  }
+  return '';
+}
+
+/* ---------------- 宿主工作区列表（可选 API，必须 feature-detect） ---------------- */
+
+function pickField(obj, names) {
+  for (let i = 0; i < names.length; i++) {
+    const v = obj[names[i]];
+    if (typeof v === 'string' && v.trim()) return v.trim();
+  }
+  return '';
+}
+
+async function refreshWorkspaceList() {
+  wsList = [];
+  try {
+    if (!C || !C.workspace || typeof C.workspace.list !== 'function') return;
+    let l = C.workspace.list();
+    if (l && typeof l.then === 'function') l = await l;
+    let arr = l;
+    if (!Array.isArray(arr)) {
+      if (isObj(arr)) {
+        const inner = arr.workspaces || arr.list || arr.items || arr.vaults;
+        if (Array.isArray(inner)) arr = inner;
+        else {
+          const obj = arr;
+          arr = Object.keys(obj).map((k) => {
+            const v = obj[k];
+            return isObj(v) ? Object.assign({ id: k }, v) : { id: k };
+          });
+        }
+      } else arr = [];
+    }
+    const out = [];
+    const pathFields = ['path', 'root', 'rootPath', 'dir', 'folder', 'fsPath', 'vaultPath'];
+    for (let i = 0; i < arr.length; i++) {
+      const it = arr[i];
+      if (!isObj(it)) continue;
+      const id = pickField(it, ['id', 'workspaceId', 'vaultId', 'stableId']);
+      if (!id) continue;
+      const aliases = [id];
+      for (let j = 0; j < pathFields.length; j++) {
+        const v = it[pathFields[j]];
+        if (typeof v === 'string' && v.trim()) aliases.push(v.trim());
+      }
+      const active = !!(it.active || it.current || it.isActive || it.isCurrent);
+      out.push({ id, aliases, active });
+    }
+    wsList = out;
+  } catch (e) { wsList = []; }
+}
+
+/** 在缓存的列表里找 raw 对应的工作区；都不匹配时用活动/唯一工作区兜底 */
+function workspaceItemFor(raw) {
+  const s = wsKeyOf(raw);
+  const f = foldAlias(s);
+  for (let i = 0; i < wsList.length; i++) {
+    const it = wsList[i];
+    for (let j = 0; j < it.aliases.length; j++) {
+      if (it.aliases[j] === s || foldAlias(it.aliases[j]) === f) return it;
+    }
+  }
+  for (let i = 0; i < wsList.length; i++) if (wsList[i].active) return wsList[i];
+  if (wsList.length === 1) return wsList[0];
+  return null;
+}
+
+function stableIdFromList(raw) {
+  const it = workspaceItemFor(raw);
+  return it ? wsKeyOf(it.id) : '';
+}
+
+/**
+ * 遇到列表里认不出的库标识时，在后台刷新一次 workspace.list()（feature-detect；
+ * 不阻塞 decorate，保持装饰同步）。根目录改名后宿主可能换了工作区 id 或路径，
+ * 列表跟上后再把新 id / 新路径登记成已有分区的别名并重绘一次。
+ */
+function refreshWorkspaceListSoon() {
+  if (wsListBusy) return;
+  if (!C || !C.workspace || typeof C.workspace.list !== 'function') return;
+  const now = Date.now();
+  if (now - wsListTryAt < 1000) return;      // 限流：避免认不出的每一行都触发请求
+  wsListTryAt = now;
+  wsListBusy = true;
+  refreshWorkspaceList().then(() => {
+    wsListBusy = false;
+    if (bindWorkspaceAliases()) saveCfg().catch(() => {});
+    scheduleWsRepaint();                     // 让按旧映射画过的行按新别名重画
+  }).catch(() => { wsListBusy = false; });
+}
+
+/** 把列表里已知的稳定 id / 路径登记成已有分区的别名 */
+function bindWorkspaceAliases() {
+  let changed = false;
+  if (!wsList.length) return false;
+  for (let i = 0; i < wsList.length; i++) {
+    const it = wsList[i];
+    let targetKey = findVaultKey(it.id);
+    if (!targetKey) {
+      for (let j = 0; j < it.aliases.length && !targetKey; j++) targetKey = findVaultKey(it.aliases[j]);
+    }
+    if (!targetKey && storeMode === 'vault' && (it.active || wsList.length === 1)) targetKey = currentWs;
+    if (!targetKey || !byVault[targetKey]) continue;
+    for (let j = 0; j < it.aliases.length; j++) {
+      if (addAlias(byVault[targetKey], it.aliases[j])) changed = true;
+    }
+  }
+  return changed;
+}
+
+/**
+ * workspaceId / 路径 → 稳定库 id。
+ * 顺序：主键/别名命中 → ctx.workspace.list() 的稳定 id → default。
+ * 库内文件模式只属于当前库：列表里属于别的库的 id 不直接切过去。
+ */
+function resolveVaultKey(raw) {
+  const s = wsKeyOf(raw);
+  const hit = findVaultKey(s);
+  if (hit) return hit;
+  const sid = stableIdFromList(s);
+  if (sid) {
+    const m = findVaultKey(sid);
+    if (m) return m;
+    if (storeMode !== 'vault') return sid;
+  }
+  const def = findVaultKey('default');
+  if (def) return def;
+  /* 列表还没跟上（例如库根目录刚改名、decorate 又必须同步）：插件模式先沿用当前库，
+     随后由 refreshWorkspaceListSoon 按新列表归位；库内文件只属于当前库，仍退回 default 由调用方拦下 */
+  if (storeMode !== 'vault' && byVault[currentWs]) return currentWs;
+  return 'default';
+}
+
+/** 合并两个库分区：配置以 dst 为准，缺的补进来，别名并集 */
+function mergeParts(dst, src) {
+  if (!dst || !src) return;
+  if (!Array.isArray(dst.aliases)) dst.aliases = [];
+  const fk = Object.keys(src.folders || {});
+  for (let i = 0; i < fk.length; i++) {
+    if (!(fk[i] in dst.folders)) dst.folders[fk[i]] = src.folders[fk[i]];
+  }
+  const rules = Array.isArray(src.rules) ? src.rules : [];
+  for (let i = 0; i < rules.length; i++) {
+    if (dst.rules.indexOf(rules[i]) === -1) dst.rules.push(rules[i]);
+  }
+  const al = Array.isArray(src.aliases) ? src.aliases : [];
+  for (let i = 0; i < al.length; i++) addAlias(dst, al[i]);
+}
+
 /** 让 cfg 指向某个库的分区；该库首次露面时才建表 */
 function activateWs(key) {
   const k = wsKeyOf(key);
-  if (!byWs[k]) byWs[k] = { folders: {}, rules: [] };
+  if (!byVault[k]) byVault[k] = newPart();
+  if (!Array.isArray(byVault[k].aliases)) byVault[k].aliases = [];
   currentWs = k;
-  cfg = byWs[k];
+  cfg = byVault[k];
   reindex();
   regexCache.clear();
 }
 
+/** 库内文件模式的稳定 uuid：第一次写盘时生成，之后一直沿用 */
+function ensureVaultUuid() {
+  if (isUuid(currentWs)) return currentWs;
+  const id = newVaultId();
+  const old = byVault[currentWs];
+  if (old) {
+    addAlias(old, currentWs);
+    byVault[id] = old;
+    delete byVault[currentWs];
+  } else {
+    byVault[id] = newPart();
+  }
+  currentWs = id;
+  cfg = byVault[id];
+  return id;
+}
+
 /**
  * 切到另一个库。返回是否真的切了。
+ * key 可以是 workspaceId / 路径 / 稳定 id，先经别名归一。
  * 升级前的扁平配置属于「当时那个库」，第一次认出真实库标识时整份搬过去，避免升级后图标消失。
  */
 function switchWs(key) {
-  const k = wsKeyOf(key);
-  if (k === currentWs) return false;
+  const k = resolveVaultKey(key);
+  /* 库内文件只属于当前库：认不出的 id 不把当前库切走，避免把本库配置写到别处 */
+  if (storeMode === 'vault' && k === 'default' && currentWs !== 'default') return false;
+  if (k === currentWs) {
+    const rawSame = typeof key === 'string' ? key.trim() : '';
+    if (storeMode !== 'vault' && k !== 'default' && rawSame && rawSame !== k && byVault[k]) {
+      if (addAlias(byVault[k], rawSame)) saveCfg().catch(() => {});
+    }
+    return false;
+  }
   if (legacyPending && k !== 'default') {
-    const old = byWs.default;
-    const cur = byWs[k];
+    const old = byVault.default;
+    const cur = byVault[k];
     const empty = !cur || (!Object.keys(cur.folders).length && !cur.rules.length);
     legacyPending = false;
-    if (old && empty) byWs[k] = old;
-    delete byWs.default;
+    if (old) {
+      if (empty) byVault[k] = old;
+      else mergeParts(cur, old);
+      delete byVault.default;
+    }
   }
   activateWs(k);
+  const raw = typeof key === 'string' ? key.trim() : '';
+  if (storeMode !== 'vault' && k !== 'default' && raw && raw !== k) addAlias(cfg, raw);
   return true;
 }
 
+/* ---------------- 规则作用域 / 最近使用 ---------------- */
+
+function normScope(v) {
+  return v === 'file' || v === 'any' || v === 'folder' ? v : 'folder';
+}
+
+function normRule(r) {
+  if (!isObj(r)) return null;
+  if (typeof r.p !== 'string' || typeof r.icon !== 'string' || !LUCIDE[r.icon]) return null;
+  const type = (r.type === 'startsWith' || r.type === 'regex' || r.type === 'contains') ? r.type : 'contains';
+  return {
+    id: (typeof r.id === 'string' && r.id) ? r.id : ('r' + Date.now()),
+    type,
+    p: r.p,
+    icon: r.icon,
+    scope: normScope(r.scope),
+  };
+}
+
+function partOf(p) {
+  const folders = (p && p.folders && typeof p.folders === 'object' && !Array.isArray(p.folders)) ? p.folders : {};
+  const rawRules = (p && Array.isArray(p.rules)) ? p.rules : [];
+  const rules = [];
+  for (let i = 0; i < rawRules.length; i++) {
+    const r = rawRules[i];
+    if (!isObj(r)) { rules.push(r); continue; }
+    const ok = r.scope === 'file' || r.scope === 'any' || r.scope === 'folder';
+    if (!ok) scopeMigrated = true;
+    rules.push(Object.assign({}, r, { scope: normScope(r.scope) }));
+  }
+  const out = { folders, rules, aliases: [] };
+  setAliases(out, p && p.aliases);
+  return out;
+}
+
+function parseRecent(list) {
+  const out = [];
+  if (!Array.isArray(list)) return out;
+  for (let i = 0; i < list.length && out.length < RECENT_MAX; i++) {
+    const n = list[i];
+    if (typeof n !== 'string' || !LUCIDE[n] || out.indexOf(n) !== -1) continue;
+    out.push(n);
+  }
+  return out;
+}
+
+function mergeRecent(a, b) {
+  const out = [];
+  const add = (list) => {
+    if (!Array.isArray(list)) return;
+    for (let i = 0; i < list.length && out.length < RECENT_MAX; i++) {
+      const n = list[i];
+      if (typeof n !== 'string' || !LUCIDE[n] || out.indexOf(n) !== -1) continue;
+      out.push(n);
+    }
+  };
+  add(a);
+  add(b);
+  return out;
+}
+
+function rememberRecent(name) {
+  if (typeof name !== 'string' || !LUCIDE[name]) return;
+  recent = [name].concat(recent.filter((x) => x !== name)).slice(0, RECENT_MAX);
+}
+
+/** 读库内文件的一份数据，整成「单个稳定 uuid 分区」 */
+function loadVaultFile(data) {
+  let vaultKey = (typeof data.vaultId === 'string' && data.vaultId.trim()) ? data.vaultId.trim() : '';
+  const part = newPart();
+  let dirty = data.v !== CONFIG_V;
+
+  if (isObj(data.byVault)) {
+    const ks = Object.keys(data.byVault);
+    for (let i = 0; i < ks.length; i++) {
+      if (!isObj(data.byVault[ks[i]])) continue;
+      const p = partOf(data.byVault[ks[i]]);
+      mergeParts(part, p);
+      if (ks[i] !== vaultKey) addAlias(part, ks[i]);
+    }
+    if (!vaultKey || ks.length !== 1 || !data.byVault[vaultKey]) dirty = true;
+  } else if (isObj(data.byWs)) {
+    /* v3 库内文件：旧 key 全部降级成别名 */
+    const ks = Object.keys(data.byWs);
+    for (let i = 0; i < ks.length; i++) {
+      if (!isObj(data.byWs[ks[i]])) continue;
+      mergeParts(part, partOf(data.byWs[ks[i]]));
+      addAlias(part, ks[i]);
+    }
+    dirty = true;
+  } else if (isObj(data.folders)) {
+    /* v2 扁平配置 */
+    mergeParts(part, partOf(data));
+    dirty = true;
+  } else {
+    dirty = true;
+  }
+
+  if (!vaultKey) { vaultKey = newVaultId(); dirty = true; }
+  vaultKey = wsKeyOf(vaultKey);
+  byVault = {};
+  byVault[vaultKey] = part;
+  return { key: vaultKey, dirty };
+}
+
 async function loadCfg() {
+  await refreshWorkspaceList();
   try { storeMode = (await C.storage.get(MODE_KEY)) === 'vault' ? 'vault' : 'plugin'; }
   catch (e) { storeMode = 'plugin'; }
 
   let raw = null;
   try { raw = await C.storage.get(STORE_KEY); } catch (e) { raw = null; }
+  const stored = raw;
 
   /* 库内模式：以库文件为准；文件不存在就用本机副本补写一份 */
   let seedVault = false;
+  let fromFile = null;
   if (storeMode === 'vault') {
-    const fromFile = await readVaultCfg();
+    fromFile = await readVaultCfg();
     if (fromFile) raw = fromFile;
     else if (raw) seedVault = true;
   }
 
-  byWs = {};
+  byVault = {};
   legacyPending = false;
+  scopeMigrated = false;
+  currentWs = 'default';
+  cfg = newPart();
+  let dirty = false;
+  let startKey = 'default';
 
-  const part = (p) => ({
-    folders: (p && p.folders && typeof p.folders === 'object') ? p.folders : {},
-    rules: (p && Array.isArray(p.rules)) ? p.rules : [],
-  });
-
-  if (raw && raw.byWs && typeof raw.byWs === 'object' && !Array.isArray(raw.byWs)) {
-    const ks = Object.keys(raw.byWs);
+  if (storeMode === 'vault' && fromFile) {
+    const r = loadVaultFile(fromFile);
+    startKey = r.key;
+    dirty = r.dirty;
+  } else if (raw && isObj(raw.byVault)) {
+    const ks = Object.keys(raw.byVault);
     for (let i = 0; i < ks.length; i++) {
-      if (raw.byWs[ks[i]] && typeof raw.byWs[ks[i]] === 'object') byWs[ks[i]] = part(raw.byWs[ks[i]]);
+      if (!isObj(raw.byVault[ks[i]])) continue;
+      const k = wsKeyOf(ks[i]);
+      const p = partOf(raw.byVault[ks[i]]);
+      if (!byVault[k]) byVault[k] = p;
+      else mergeParts(byVault[k], p);
     }
-    let startKey = 'default';
-    if (raw.last && byWs[raw.last]) startKey = raw.last;
-    else { const k0 = Object.keys(byWs)[0]; if (k0) startKey = k0; }
-    activateWs(startKey);
-  } else if (raw && raw.folders && typeof raw.folders === 'object') {
-    /* v2 及更早：一份扁平配置，无从得知属于哪个库 */
-    byWs.default = part(raw);
-    legacyPending = true;
-    activateWs('default');
-  } else {
-    activateWs('default');
+    if (Object.keys(byVault).length) {
+      const oldLast = typeof raw.last === 'string' ? raw.last : '';
+      startKey = (oldLast && findVaultKey(oldLast)) || Object.keys(byVault)[0];
+    }
+    if (raw.v !== CONFIG_V) dirty = true;
+  } else if (raw && isObj(raw.byWs)) {
+    /* v3 → v4：每个旧库分一个稳定 id，旧 key 留作路径别名 */
+    const ks = Object.keys(raw.byWs);
+    const keyMap = {};
+    for (let i = 0; i < ks.length; i++) {
+      const oldKey = ks[i];
+      if (!isObj(raw.byWs[oldKey])) continue;
+      const p = partOf(raw.byWs[oldKey]);
+      let target = oldKey === 'default' ? 'default' : (stableIdFromList(oldKey) || newVaultId());
+      target = wsKeyOf(target);
+      keyMap[oldKey] = target;
+      if (oldKey !== target) addAlias(p, oldKey);
+      if (!byVault[target]) byVault[target] = p;
+      else mergeParts(byVault[target], p);
+    }
+    if (Object.keys(byVault).length) {
+      const oldLast = typeof raw.last === 'string' ? raw.last : '';
+      startKey = (oldLast && (keyMap[oldLast] || findVaultKey(oldLast))) || Object.keys(byVault)[0];
+    }
+    dirty = true;
+  } else if (raw && isObj(raw.folders)) {
+    /* v2 扁平配置：插件模式下等认出真实库时整份搬过去；库内文件直接归本库 */
+    const p = partOf(raw);
+    if (storeMode === 'vault') {
+      const id = newVaultId();
+      byVault[id] = p;
+      startKey = id;
+      dirty = true;
+    } else {
+      byVault.default = p;
+      legacyPending = true;
+      startKey = 'default';
+      dirty = true;
+    }
   }
 
+  /* recent 跨库共用：库内文件模式也保留本机那份 */
+  recent = mergeRecent(raw && raw.recent, storeMode === 'vault' ? (stored && stored.recent) : null);
+
+  if (scopeMigrated) dirty = true;
+  activateWs(startKey);
+
+  if (storeMode === 'vault') {
+    if (!isUuid(currentWs)) { ensureVaultUuid(); dirty = true; }
+  }
+  if (bindWorkspaceAliases()) dirty = true;
+
   /* 路径口径统一：反斜杠 / 重复分隔符 / 首尾斜杠；跨库一起清 */
-  let dirty = false;
-  const wkeys = Object.keys(byWs);
+  const wkeys = Object.keys(byVault);
   for (let w = 0; w < wkeys.length; w++) {
-    const box = byWs[wkeys[w]];
+    const box = byVault[wkeys[w]];
     const clean = {};
     const keys = Object.keys(box.folders);
     for (let i = 0; i < keys.length; i++) {
@@ -656,18 +1070,23 @@ async function loadCfg() {
   regexCache.clear();
 
   if (seedVault) await writeVaultCfg(vaultSnapshot());
-  if (dirty) await saveCfg();      // 归一结果落盘，避免每次启动都重算
+  if (dirty) await saveCfg();      // 归一 / 升级结果落盘，避免每次启动都重算
 }
 
 function snapshotOf() {
-  return { v: 3, byWs: byWs, last: currentWs };
+  return { v: CONFIG_V, byVault: byVault, last: currentWs, recent: recent.slice() };
 }
 
 /* 库内文件属于某个具体的库，只写这个库那一份，别把其它库的配置搬进来 */
 function vaultSnapshot() {
+  let key = currentWs;
+  let temp = false;
+  if (!isUuid(key)) { key = newVaultId(); temp = true; }
+  const part = { folders: cfg.folders, rules: cfg.rules, aliases: (cfg.aliases || []).slice() };
+  if (temp && currentWs !== 'default') addAlias(part, currentWs);
   const one = {};
-  one[currentWs] = { folders: cfg.folders, rules: cfg.rules };
-  return { v: 3, byWs: one, last: currentWs };
+  one[key] = part;
+  return { v: CONFIG_V, vaultId: key, byVault: one, last: key, recent: recent.slice() };
 }
 
 async function saveCfg(opts) {
@@ -714,6 +1133,7 @@ async function setStoreMode(mode) {
   const next = mode === 'vault' ? 'vault' : 'plugin';
   if (next === storeMode) return true;
   if (next === 'vault') {
+    ensureVaultUuid();                    // 库文件里写一次稳定 uuid，主键跟着换成它
     const ok = await writeVaultCfg(vaultSnapshot());
     if (!ok) return false;
   }
@@ -861,26 +1281,41 @@ function delRec(p) {
   return true;
 }
 
-function ruleIconOf(name) {
+function stemOf(name) {
+  const i = name.lastIndexOf('.');
+  return i > 0 ? name.slice(0, i) : name;
+}
+
+function ruleMatches(r, text) {
+  const p = r.p || '';
+  if (!p) return false;
+  if (r.type === 'startsWith') return text.indexOf(p) === 0;
+  if (r.type === 'regex') {
+    let re = regexCache.get(p);
+    if (re === undefined) {
+      try { re = new RegExp(p); } catch (err) { re = null; }
+      regexCache.set(p, re);
+    }
+    return !!(re && re.test(text));
+  }
+  return text.indexOf(p) !== -1;
+}
+
+/** kind: 'folder' | 'file'。文件默认按去掉扩展名的 stem 匹配，同时保留 basename 口径 */
+function ruleIconOf(name, kind) {
   if (!ui.rulesEnabled) return '';
+  const isFile = kind === 'file';
+  const stem = isFile ? stemOf(name) : name;
   for (let i = 0; i < cfg.rules.length; i++) {
     const r = cfg.rules[i];
     if (!r || !r.icon) continue;
-    const p = r.p || '';
-    /* 关键词为空 = 还没填完，任何类型都不命中，避免新加的规则一把套住所有文件夹 */
-    if (!p) continue;
-    if (r.type === 'startsWith') {
-      if (name.indexOf(p) === 0) return r.icon;
-    } else if (r.type === 'regex') {
-      let re = regexCache.get(p);
-      if (re === undefined) {
-        try { re = new RegExp(p); } catch (err) { re = null; }
-        regexCache.set(p, re);
-      }
-      if (re && re.test(name)) return r.icon;
-    } else {
-      if (name.indexOf(p) !== -1) return r.icon;
-    }
+    /* 关键词为空 = 还没填完，任何类型都不命中，避免新加的规则一把套住所有文件 */
+    if (!r.p) continue;
+    const scope = normScope(r.scope);
+    if (isFile) { if (scope === 'folder') continue; }
+    else if (scope === 'file') continue;
+    if (ruleMatches(r, stem)) return r.icon;
+    if (isFile && stem !== name && ruleMatches(r, name)) return r.icon;
   }
   return '';
 }
@@ -899,34 +1334,46 @@ function scheduleWsRepaint() {
 
 function decorateRow(entry) {
   if (!ui.enabled) return null;
-  if (!entry || !isDir(entry)) return null;
+  if (!entry) return null;
   const path = normPath(entryPath(entry));
   if (!path) return null;
+  const dir = isDir(entry);
 
-  /* 宿主若在文件树行上给出 workspaceId，就以它为准切库；没给则沿用当前库 */
+  /* 宿主若在文件树行上给出 workspaceId，先归一到稳定库 id；没给则沿用当前库 */
   const wsRaw = entry.workspaceId || entry.vaultId
     || (entry.workspace && entry.workspace.id) || (entry.vault && entry.vault.id) || '';
   if (wsRaw) {
     wsDiag.entryWs = true;
-    if (wsKeyOf(wsRaw) !== currentWs && switchWs(wsRaw)) scheduleWsRepaint();
+    const knownWs = !!findVaultKey(wsRaw);
+    const rk = resolveVaultKey(wsRaw);
+    /* 既不在分区/别名里，也不在缓存的 workspace.list() 里：后台刷新列表再归位 */
+    if (!knownWs && !workspaceItemFor(wsRaw)) refreshWorkspaceListSoon();
+    /* 库内文件只属于当前库：认不出的 id 多半是别的库的行，不切走、不误用本库图标 */
+    if (storeMode === 'vault' && rk === 'default' && currentWs !== 'default') return null;
+    if (storeMode !== 'vault' && rk !== 'default' && byVault[rk] && wsRaw !== rk) {
+      if (addAlias(byVault[rk], wsRaw)) saveCfg().catch(() => {});   // 路径别名登记下来，下次根目录变了也认得
+    }
+    if (rk !== currentWs && switchWs(wsRaw)) scheduleWsRepaint();
   } else if (wsDiag.entryWs === null) {
     wsDiag.entryWs = false;
   }
 
+  const name = baseOf(path);
   const rec = getRec(path);
-  const icon = (rec && rec.icon) || ruleIconOf(baseOf(path)) || ui.defaultIcon;
+  /* 文件夹与文件共用同一张表；文件行只命中记录或文件/通用规则，不吃「文件夹默认图标」 */
+  const icon = (rec && rec.icon) || ruleIconOf(name, dir ? 'folder' : 'file') || (dir ? ui.defaultIcon : '');
   if (!icon) return null;
 
   const mark = markOf(icon);
   if (!mark) return null;
 
   const out = { icon: mark };
-  /* 颜色只认该文件夹自身的记录，不继承任何全局值：留空即跟随主题 */
+  /* 颜色只认当前这一项自身的记录，不继承任何全局值：留空即跟随主题 */
   const color = rec && rec.color;
   const badge = (rec && rec.badge) || ui.badge;
   if (color) out.color = color;
   if (badge) out.badge = badge;
-  if (ui.showTooltip) out.tooltip = entry.name || baseOf(path);
+  if (ui.showTooltip) out.tooltip = entry.name || name;
   return out;
 }
 
@@ -934,23 +1381,41 @@ function refreshTree() {
   try { if (decoHandle && decoHandle.refresh) decoHandle.refresh(); } catch (e) { /* noop */ }
 }
 
-/** 这个文件夹当前的图标从哪来：手动 / 名称规则 / 全局默认 / 无 */
-function sourceOf(path) {
+/** 这一项当前的图标从哪来：手动 / 名称规则 / 全局默认 / 无 */
+function sourceOf(path, kind) {
+  const isFile = kind === 'file';
   const rec = getRec(path);
   if (rec && rec.icon) return { kind: 'manual', icon: rec.icon, text: '已单独设置，点其它图标即可覆盖' };
-  const r = ruleIconOf(baseOf(path));
+  const r = ruleIconOf(baseOf(path), isFile ? 'file' : 'folder');
   if (r) return { kind: 'rule', icon: r, text: '来自名称规则，选图标后改为单独设置' };
-  if (ui.defaultIcon) return { kind: 'default', icon: ui.defaultIcon, text: '来自全局默认，选图标后改为单独设置' };
+  if (!isFile && ui.defaultIcon) return { kind: 'default', icon: ui.defaultIcon, text: '来自全局默认，选图标后改为单独设置' };
   return { kind: 'none', icon: '', text: '未设置图标' };
+}
+
+/** 右键菜单 enabled 用：不切库也要判断目标库那行有没有记录（先归一稳定 id） */
+function vaultHasRec(wsRaw, path) {
+  const p = normPath(path);
+  if (!p) return false;
+  if (!wsRaw) return !!getRec(p);
+  const k = resolveVaultKey(wsRaw);
+  const part = byVault[k];
+  if (!part || !part.folders) return false;
+  if (part.folders[p]) return true;
+  const lower = p.toLowerCase();
+  const keys = Object.keys(part.folders);
+  for (let i = 0; i < keys.length; i++) if (keys[i].toLowerCase() === lower) return true;
+  return false;
 }
 
 /* ---------------- 目录改名迁移 ---------------- */
 
 /**
- * 把挂在 oldDir 及其子目录下的配置整体搬到 newDir。
- * 只在确认 oldDir 已不存在（目录级改名/移动）时调用，避免单文件移动误改文件夹图标。
+ * 把挂在 oldDir 及其子目录下的配置整体搬到 newDir（文件和文件夹记录共用一张表）。
+ * 也用于单个文件改名的精确迁移；目录级批量迁移只在确认 oldDir 已不存在时由 flushMoves 调用。
  */
 function migrateDir(oldDir, newDir) {
+  oldDir = normPath(oldDir);
+  newDir = normPath(newDir);
   if (!oldDir || !newDir || oldDir === newDir) return false;
   let hit = false;
   const keys = Object.keys(cfg.folders);
@@ -1000,7 +1465,7 @@ async function flushMoves() {
     let left = false;
     for (let j = 0; j < files.length; j++) {
       const p = files[j] && files[j].path;
-      if (typeof p === 'string' && p.indexOf(oldDir + '/') === 0) { left = true; break; }
+      if (typeof p === 'string' && normPath(p).indexOf(oldDir + '/') === 0) { left = true; break; }
     }
     if (left) continue;                       // 旧目录还有文件 → 只是移走文件
     if (migrateDir(oldDir, newDir)) hit = true;
@@ -1015,13 +1480,16 @@ async function flushMoves() {
 
 function onRename(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return;
+  const oa = normPath(a);
+  const ob = normPath(b);
+  if (!oa || !ob) return;
 
   let hit = false;
-  if (migrateDir(a, b)) hit = true;
-  else if (migrateDir(b, a)) hit = true;
+  if (migrateDir(oa, ob)) hit = true;
+  else if (migrateDir(ob, oa)) hit = true;
 
-  queueMove(dirOf(a), dirOf(b));
-  queueMove(dirOf(b), dirOf(a));
+  queueMove(dirOf(oa), dirOf(ob));
+  queueMove(dirOf(ob), dirOf(oa));
 
   if (hit) {
     saveCfg();
@@ -1055,6 +1523,12 @@ function injectStyle() {
 .fi-cell.on{border-color:var(--primary-color,#60a5fa);background:var(--ui-hover,rgba(128,128,128,.15))}
 .fi-cell .fi-name{position:absolute;bottom:4px;left:2px;right:2px;text-align:center;font-size:11px;line-height:1.15;opacity:.7;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .fi-empty{padding:22px 10px;text-align:center;opacity:.6;font-size:12px}
+/* 最近使用：选择面板顶部一行，横向排开，不参与网格分批计数 */
+.fi-recent{display:flex;align-items:center;gap:4px;padding:4px 12px 6px;overflow-x:auto;white-space:nowrap}
+.fi-recent .fi-label{flex:none;margin-right:4px}
+.fi-rcell{flex:none;display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;border-radius:6px;border:1px solid transparent;background:none;color:inherit;cursor:pointer}
+.fi-rcell:hover{border-color:var(--background-modifier-border,#333);background:var(--ui-hover,rgba(128,128,128,.15))}
+.fi-rcell.on{border-color:var(--primary-color,#60a5fa);background:var(--ui-hover,rgba(128,128,128,.15))}
 .fi-wide .fi-grid{grid-template-columns:repeat(auto-fill,minmax(90px,1fr));gap:10px}
 .fi-wide .fi-cell{height:94px;border-radius:9px}
 .fi-wide .fi-cell .fi-name{font-size:12px;bottom:8px;opacity:.74}
@@ -1071,7 +1545,7 @@ function injectStyle() {
 /* 宿主的全局 CSS 不保证 border-box；不锁住的话 100% 宽的输入框会溢出栅格、压到下一列上 */
 .fi-root,.fi-root *,.fi-pop,.fi-pop *{box-sizing:border-box}
 /* 末列给删除按钮固定 52px：列头那格是空的，用 auto 会塌成 0，导致列头与数据行错位 */
-.fi-row{display:grid;grid-template-columns:30px 88px minmax(140px,420px) minmax(96px,132px) 52px;
+.fi-row{display:grid;grid-template-columns:30px 84px 76px minmax(120px,420px) minmax(96px,132px) 52px;
   justify-content:start;column-gap:12px;align-items:center;padding:9px 0;
   border-bottom:1px solid var(--background-modifier-border,#2a2a2a)}
 .fi-row>*{min-width:0}
@@ -1182,7 +1656,7 @@ async function scanStale(keys, grid, host) {
     if (set.has(c.title)) c.classList.add('gone');
   }
   const bar = h('div', 'fi-stale');
-  bar.appendChild(h('span', null, gone.length + ' 项指向的文件夹已不存在'));
+  bar.appendChild(h('span', null, gone.length + ' 项指向的文件或文件夹已不存在'));
   const b = h('button', 'fi-btn', '清理');
   b.title = gone.join('\n');
   b.addEventListener('click', async () => {
@@ -1222,7 +1696,7 @@ function mountIconPane(host, opts) {
   /* 目标：视图里才显示路径，浮层标题已有 */
   if (!opts.compact && !pick && target.path) {
     const tg = h('div', 'fi-target');
-    tg.appendChild(h('b', null, '目标文件夹'));
+    tg.appendChild(h('b', null, target.kind === 'file' ? '目标文件' : '目标文件夹'));
     tg.appendChild(h('code', null, target.path));
     host.appendChild(tg);
   }
@@ -1235,7 +1709,7 @@ function mountIconPane(host, opts) {
   function renderSrc() {
     srcHost.replaceChildren();
     if (pick || !target.path) return;
-    const src = sourceOf(target.path);
+    const src = sourceOf(target.path, target.kind);
     const line = h('div', 'fi-src');
     line.appendChild(h('span', 'fi-dot ' + src.kind));
     if (src.icon) line.appendChild(svgEl(src.icon, 13));
@@ -1244,6 +1718,10 @@ function mountIconPane(host, opts) {
   }
   renderSrc();
 
+  /* 最近使用：无搜索词时在面板顶部显示一行（独立于网格，不影响分批计数） */
+  const recentHost = h('div', 'fi-recent');
+  host.appendChild(recentHost);
+
   /* 无目标 → 已配置总览 */
   if (!pick && !target.path) {
     const body0 = h('div', 'fi-body');
@@ -1251,7 +1729,7 @@ function mountIconPane(host, opts) {
     const keys = Object.keys(cfg.folders).sort();
     count.textContent = keys.length + ' 个已设置';
     if (!keys.length) {
-      body0.appendChild(h('div', 'fi-empty', '还没有配置任何文件夹图标。从文件树右键开始。'));
+      body0.appendChild(h('div', 'fi-empty', '还没有配置任何图标。从文件树右键开始。'));
       return;
     }
     const g0 = h('div', 'fi-grid');
@@ -1289,8 +1767,32 @@ function mountIconPane(host, opts) {
     }
   }
 
+  function renderRecent() {
+    recentHost.replaceChildren();
+    if ((!pick && !target.path) || String(queryTxt || '').trim() || !recent.length) {
+      recentHost.style.display = 'none';
+      return;
+    }
+    const list = recent.filter((n) => LUCIDE[n]).slice(0, RECENT_MAX);
+    if (!list.length) { recentHost.style.display = 'none'; return; }
+    recentHost.style.display = '';
+    recentHost.appendChild(h('span', 'fi-label', '最近使用'));
+    for (let i = 0; i < list.length; i++) {
+      const name = list[i];
+      const b = h('button', 'fi-rcell' + (name === selected ? ' on' : ''));
+      b.dataset.name = name;
+      b.title = name;
+      b.appendChild(svgEl(name, 18));
+      b.addEventListener('click', () => applyIcon(name));
+      recentHost.appendChild(b);
+    }
+  }
+
   function renderGrid() {
+    /* 先摘掉上一份网格的滚动监听，搜索换结果或结果为空都不残留 */
+    if (gridTeardown) { gridTeardown(); gridTeardown = null; }
     body.replaceChildren();
+    renderRecent();
     let list = searchIcons(queryTxt);
     /* 无搜索词时把当前图标置顶，保证一打开就能看到现状 */
     if (!queryTxt && selected) {
@@ -1336,8 +1838,6 @@ function mountIconPane(host, opts) {
        监听它的 scroll 就永远不触发。这就是「全屏模式滚动加载不生效」的根因。
        改为在 document 捕获阶段听 scroll（任何元素滚动都会经过捕获链），
        再用几何判断是否接近网格底部：容器自身可滚就用容器下沿，否则退回视口下沿。 */
-    if (gridTeardown) { gridTeardown(); gridTeardown = null; }
-
     const raf = typeof requestAnimationFrame === 'function'
       ? (fn) => requestAnimationFrame(fn)
       : (fn) => setTimeout(fn, 16);
@@ -1389,7 +1889,8 @@ function mountIconPane(host, opts) {
   }
 
   async function applyIcon(name) {
-    if (pick) { pick.onPick(name); return; }
+    rememberRecent(name);
+    if (pick) { renderRecent(); pick.onPick(name); return; }
     const prev = getRec(target.path) || {};
     const rec = { icon: name };
     if (prev.color) rec.color = prev.color;
@@ -1399,6 +1900,7 @@ function mountIconPane(host, opts) {
     await saveCfg();
     refreshTree();
     syncSelected();
+    renderRecent();
     renderSrc();
     renderFoot();
     C.ui.notice('已设置：' + (target.name || baseOf(target.path)) + ' → ' + name);
@@ -1418,7 +1920,7 @@ function mountIconPane(host, opts) {
     foot.appendChild(h('span', 'fi-label', '颜色'));
     const col = h('input', 'fi-in');
     col.placeholder = '留空=跟随主题';
-    col.title = '只作用于这个文件夹的图标。留空即完全跟随主题；也可填 var(--primary-color) 这类主题变量。';
+    col.title = '只作用于当前这一项的图标。留空即完全跟随主题；也可填 var(--primary-color) 这类主题变量。';
     col.value = (rec && rec.color) || '';
     foot.appendChild(col);
 
@@ -1518,15 +2020,15 @@ function paintRules(host) {
   host.replaceChildren();
 
   host.appendChild(h('p', 'fi-lead',
-    '名字命中关键词的文件夹，统一换成指定图标；新建的同类文件夹自动跟上。'));
+    '名字命中关键词的文件或文件夹，统一换成指定图标；新建的同类自动跟上。'));
   host.appendChild(h('p', 'fi-note',
-    '自上而下取第一条命中；手动设过图标的文件夹优先。规则只换图标，不改颜色。'));
+    '自上而下取第一条命中；手动设过图标的优先。按文件名匹配时默认忽略扩展名，写全名（含扩展名）也能命中。规则只换图标，不改颜色。'));
 
   const bar = h('div', 'fi-toolbar');
   const addBtn = h('button', 'fi-btn', '+ 新增规则');
   addBtn.addEventListener('click', async () => {
     /* 新规则故意不预置图标：没选图标前这条规则不生效，避免「看起来没反应」 */
-    cfg.rules.push({ id: 'r' + Date.now(), type: 'contains', p: '', icon: '' });
+    cfg.rules.push({ id: 'r' + Date.now(), type: 'contains', p: '', icon: '', scope: 'folder' });
     await saveCfg();
     refreshTree();
     paintRules(host);
@@ -1541,11 +2043,12 @@ function paintRules(host) {
     return;
   }
 
-  /* 列头：四个格子依次是 图标 / 条件 / 关键词 / 套用图标；末列留给删除按钮占位，保证列宽与数据行一致 */
+  /* 列头：图标 / 适用对象 / 条件 / 关键词 / 套用图标；末列留给删除按钮占位，保证列宽与数据行一致 */
   const head = h('div', 'fi-row fi-row-head');
   head.appendChild(h('span', null, '图标'));
+  head.appendChild(h('span', null, '适用对象'));
   head.appendChild(h('span', null, '判断方式'));
-  head.appendChild(h('span', null, '文件夹名里的关键词'));
+  head.appendChild(h('span', null, '名称里的关键词'));
   head.appendChild(h('span', null, '套用图标'));
   head.appendChild(h('span'));
   host.appendChild(head);
@@ -1559,6 +2062,20 @@ function paintRules(host) {
     iconBtn.title = '点此挑选图标';
     iconBtn.appendChild(svgEl(r.icon || 'circle-dashed', 16));
     row.appendChild(iconBtn);
+
+    /* 作用范围：文件夹 / 文件 / 两者都适用 */
+    const scope = h('select');
+    [['folder', '文件夹'], ['file', '文件'], ['any', '两者']].forEach(([v, l]) => {
+      const o = h('option', null, l);
+      o.value = v;
+      if (normScope(r.scope) === v) o.selected = true;
+      scope.appendChild(o);
+    });
+    scope.addEventListener('change', async () => {
+      r.scope = normScope(scope.value);
+      await saveCfg(); refreshTree();
+    });
+    row.appendChild(scope);
 
     const type = h('select');
     [['contains', '包含'], ['startsWith', '开头是'], ['regex', '正则']].forEach(([v, l]) => {
@@ -1592,6 +2109,11 @@ function paintRules(host) {
     nameBtn.appendChild(h('span', 'cv', '⌄'));
     row.appendChild(nameBtn);
 
+    const scopeWord = () => {
+      const sc = normScope(r.scope);
+      return sc === 'file' ? '文件' : (sc === 'any' ? '文件或文件夹' : '文件夹');
+    };
+
     const openPicker = (anchorEl) => {
       openPickerAt(anchorEl, r.icon, async (name) => {
         r.icon = name;
@@ -1599,7 +2121,7 @@ function paintRules(host) {
         await saveCfg();
         refreshTree();
         paintRules(host);
-        C.ui.notice('规则已改为：' + name + (r.p ? '（命中「' + r.p + '」的文件夹）' : '（填上关键词后生效）'));
+        C.ui.notice('规则已改为：' + name + (r.p ? '（命中「' + r.p + '」的' + scopeWord() + '）' : '（填上关键词后生效）'));
       });
     };
     iconBtn.addEventListener('click', () => openPicker(iconBtn));
@@ -1641,13 +2163,19 @@ function cleanPart(src, acc) {
 
 function cleanRules(list, fallback) {
   if (!Array.isArray(list)) return fallback;
-  return list.filter((r) => r && typeof r.p === 'string' && typeof r.icon === 'string' && LUCIDE[r.icon]).slice(0, 8);
+  const out = [];
+  for (let i = 0; i < list.length && out.length < 8; i++) {
+    const r = normRule(list[i]);
+    if (r) out.push(r);
+  }
+  return out;
 }
 
 /**
- * 导入：认识两种形状。
- *   v3 { byWs: { 库: {folders, rules} }, last }  → 整份覆盖（多库备份的还原）
- *   v2 { folders, rules }                       → 只覆盖当前库
+ * 导入：认识三种形状。
+ *   v4 { byVault: { 稳定id: {folders, rules, aliases} }, last, recent } → 整份覆盖
+ *   v3 { byWs: { 库: {folders, rules} }, last }                        → 整份覆盖并升级
+ *   v2 { folders, rules }                                              → 只覆盖当前库
  * 图标名不存在的条目一律丢弃并计数，不写脏数据。
  */
 function importCfg(text, only) {
@@ -1660,38 +2188,76 @@ function importCfg(text, only) {
   /* only：这份数据属于「当前库」，只覆盖当前库那一份，别动别的库 */
   if (only) {
     let one = data;
-    if (data.byWs && typeof data.byWs === 'object' && !Array.isArray(data.byWs)) {
-      one = (data.last && data.byWs[data.last]) || Object.values(data.byWs)[0] || {};
+    if (isObj(data.byVault)) {
+      const pick = (typeof data.vaultId === 'string' && data.byVault[data.vaultId]) ? data.vaultId
+        : ((typeof data.last === 'string' && data.byVault[data.last]) ? data.last : Object.keys(data.byVault)[0]);
+      one = pick ? data.byVault[pick] : {};
+    } else if (isObj(data.byWs)) {
+      one = (typeof data.last === 'string' && data.byWs[data.last]) || Object.values(data.byWs)[0] || {};
     }
-    if (!one || typeof one !== 'object') return '备份里没有可用的数据';
+    if (!isObj(one)) return '备份里没有可用的数据';
     cfg.folders = cleanPart(one.folders, acc);
     cfg.rules = cleanRules(one.rules, cfg.rules);
+    if (Array.isArray(one.aliases)) setAliases(cfg, one.aliases);
+    if (Array.isArray(data.recent)) recent = mergeRecent(data.recent, recent);
     reindex();
     regexCache.clear();
     return { n: acc.n, skip: acc.skip, rules: cfg.rules.length };
   }
 
-  if (data.byWs && typeof data.byWs === 'object' && !Array.isArray(data.byWs)) {
-    const ks = Object.keys(data.byWs);
+  if (isObj(data.byVault)) {
+    const ks = Object.keys(data.byVault);
     if (!ks.length) return '备份里没有任何库的数据';
     const next = {};
     for (let i = 0; i < ks.length; i++) {
-      const p = data.byWs[ks[i]];
-      if (!p || typeof p !== 'object') continue;
-      next[ks[i]] = {
+      const p = data.byVault[ks[i]];
+      if (!isObj(p)) continue;
+      const k = wsKeyOf(ks[i]);
+      const part = {
         folders: cleanPart(p.folders, acc),
         rules: cleanRules(p.rules, []),
+        aliases: [],
       };
+      setAliases(part, p.aliases);
+      if (!next[k]) next[k] = part; else mergeParts(next[k], part);
     }
-    byWs = next;
+    if (!Object.keys(next).length) return '备份里没有任何库的数据';
+    byVault = next;
     legacyPending = false;
-    activateWs(data.last && next[wsKeyOf(data.last)] ? data.last : Object.keys(next)[0]);
+    const lastHit = typeof data.last === 'string' ? findVaultKey(data.last) : '';
+    activateWs(lastHit || Object.keys(next)[0]);
+  } else if (isObj(data.byWs)) {
+    const ks = Object.keys(data.byWs);
+    if (!ks.length) return '备份里没有任何库的数据';
+    const next = {};
+    const keyMap = {};
+    for (let i = 0; i < ks.length; i++) {
+      const p = data.byWs[ks[i]];
+      if (!isObj(p)) continue;
+      let target = ks[i] === 'default' ? 'default' : (stableIdFromList(ks[i]) || newVaultId());
+      target = wsKeyOf(target);
+      keyMap[ks[i]] = target;
+      const part = {
+        folders: cleanPart(p.folders, acc),
+        rules: cleanRules(p.rules, []),
+        aliases: [],
+      };
+      if (ks[i] !== target) addAlias(part, ks[i]);
+      if (!next[target]) next[target] = part; else mergeParts(next[target], part);
+    }
+    if (!Object.keys(next).length) return '备份里没有任何库的数据';
+    byVault = next;
+    legacyPending = false;
+    const oldLast = typeof data.last === 'string' ? data.last : '';
+    const lastKey = oldLast ? (keyMap[oldLast] || findVaultKey(oldLast)) : '';
+    activateWs(lastKey || Object.keys(next)[0]);
   } else {
     if (!data.folders || typeof data.folders !== 'object' || Array.isArray(data.folders)) return '缺少 folders 字段';
     cfg.folders = cleanPart(data.folders, acc);
     cfg.rules = cleanRules(data.rules, cfg.rules);
   }
 
+  if (Array.isArray(data.recent)) recent = parseRecent(data.recent);
   reindex();
   regexCache.clear();
   return { n: acc.n, skip: acc.skip, rules: cfg.rules.length };
@@ -1704,26 +2270,26 @@ function paintData(host) {
   const nRule = cfg.rules.length;
 
   host.appendChild(h('div', 'fi-hint',
-    '这里就是你的全部图标设置：哪个文件夹配哪个图标，以及按名称自动配的规则。'
+    '这里就是你的全部图标设置：哪个文件或文件夹配哪个图标，以及按名称自动配的规则。'
     + '下面显示的是当前这个笔记库的配置，备份时会带上所有库。换电脑或重装插件之前，建议先导出一份。'));
 
   /* 概览 */
   const sum = h('div', 'fi-sum');
   sum.appendChild(h('span', 'fi-sum-n', String(nFolder)));
-  sum.appendChild(h('span', 'fi-label', '个文件夹'));
+  sum.appendChild(h('span', 'fi-label', '个文件或文件夹'));
   sum.appendChild(h('span', 'fi-sum-n', String(nRule)));
   sum.appendChild(h('span', 'fi-label', '条名称规则'));
   host.appendChild(sum);
 
   /* 记忆范围：多库用户最关心「换个库会不会串」 */
-  const wsCount = Object.keys(byWs).length;
+  const wsCount = Object.keys(byVault).length;
   const wsBox = h('div', 'fi-store');
   wsBox.appendChild(h('div', 'fi-store-title', '记忆范围'));
   let wsDesc;
   if (storeMode === 'vault') {
     wsDesc = '每个笔记库的根目录各有一份配置，换库自动换一份，互不影响。';
   } else if (wsDiag.entryWs === true) {
-    wsDesc = '按笔记库分开记，已记下 ' + wsCount + ' 个库（当前：' + currentWs + '）。';
+    wsDesc = '按笔记库分开记，已记下 ' + wsCount + ' 个库，当前库已识别。';
   } else if (wsDiag.entryWs === false) {
     wsDesc = '当前客户端没告诉插件「这是哪个库」，多个库可能共用一份设置——'
       + '两边有同名文件夹时会串用图标。要彻底分开，请把存储位置改成「库内文件」。';
@@ -1886,10 +2452,10 @@ function paintView(container) {
   }
 }
 
-function openView(tab, path, name) {
+function openView(tab, path, name, kind) {
   closePopover();
   viewTab = tab || 'icons';
-  target = { path: path || '', name: name || (path ? baseOf(path) : '') };
+  target = { path: path || '', name: name || (path ? baseOf(path) : ''), kind: kind || '' };
   queryTxt = '';
   if (activeContainer && activeContainer.isConnected) {
     paintView(activeContainer);
@@ -1915,18 +2481,18 @@ function closePopover() {
   gridOwner = null;
 }
 
-function openPopover(path, name) {
+function openPopover(path, name, kind) {
   if (!path) { openView('icons'); return; }
   closePopover();
 
-  target = { path: path, name: name || baseOf(path) };
+  target = { path: path, name: name || baseOf(path), kind: kind || '' };
   queryTxt = '';
 
   const el = h('div', 'fi-pop');
 
   const head = h('div', 'fi-pop-head');
   const rec = getRec(path);
-  head.appendChild(svgEl((rec && rec.icon) || 'image', 15));
+  head.appendChild(svgEl((rec && rec.icon) || (kind === 'file' ? 'file' : 'image'), 15));
   const titles = h('div');
   titles.style.minWidth = '0';
   titles.appendChild(h('div', 'nm', target.name));
@@ -1944,7 +2510,7 @@ function openPopover(path, name) {
   mountIconPane(pane, {
     compact: true,
     autofocus: true,
-    onOpenFull: () => openView('icons', target.path, target.name),
+    onOpenFull: () => openView('icons', target.path, target.name, target.kind),
   });
 
   el.style.visibility = 'hidden';
@@ -1999,7 +2565,7 @@ function openPickerAt(anchorEl, curIcon, onPick) {
   const titles = h('div');
   titles.style.minWidth = '0';
   titles.appendChild(h('div', 'nm', '选择图标'));
-  titles.appendChild(h('div', 'sub', '这条规则命中的文件夹都用它'));
+  titles.appendChild(h('div', 'sub', '命中这条规则的文件或文件夹都用它'));
   head.appendChild(titles);
   const x = h('button', 'x', '×');
   x.title = '关闭（Esc）';
@@ -2073,7 +2639,7 @@ module.exports = {
       decorate: decorateRow,
     });
 
-    /* 文件树右键 */
+    /* 文件树右键：文件夹 */
     C.ui.fileTreeMenu({
       label: '设置文件夹图标…',
       icon: 'folder-cog',
@@ -2081,7 +2647,7 @@ module.exports = {
       run(t) {
         if (!t || !t.path) return;
         if (t.workspaceId) switchWs(t.workspaceId);
-        openPopover(t.path, t.name);
+        openPopover(t.path, t.name, 'folder');
       },
     });
 
@@ -2089,13 +2655,35 @@ module.exports = {
       label: '清除文件夹图标',
       icon: 'folder-x',
       when: 'folder',
-      enabled: (t) => {
-        if (!t || !t.path) return false;
-        return !!(getRec(t.path) || (t.workspaceId && byWs[wsKeyOf(t.workspaceId)]
-          && byWs[wsKeyOf(t.workspaceId)].folders[normPath(t.path)]));
-      },
+      enabled: (t) => !!(t && t.path && vaultHasRec(t.workspaceId, t.path)),
       async run(t) {
+        if (t && t.workspaceId) switchWs(t.workspaceId);
+        delRec(t.path);
+        await saveCfg();
+        refreshTree();
+        C.ui.notice('已恢复默认图标');
+      },
+    });
+
+    /* 文件树右键：文件（与文件夹共用同一张路径表） */
+    C.ui.fileTreeMenu({
+      label: '设置文件图标…',
+      icon: 'file-cog',
+      when: 'file',
+      run(t) {
+        if (!t || !t.path) return;
         if (t.workspaceId) switchWs(t.workspaceId);
+        openPopover(t.path, t.name, 'file');
+      },
+    });
+
+    C.ui.fileTreeMenu({
+      label: '清除文件图标',
+      icon: 'file-x',
+      when: 'file',
+      enabled: (t) => !!(t && t.path && vaultHasRec(t.workspaceId, t.path)),
+      async run(t) {
+        if (t && t.workspaceId) switchWs(t.workspaceId);
         delRec(t.path);
         await saveCfg();
         refreshTree();
@@ -2143,7 +2731,7 @@ module.exports = {
         await saveCfg();
         refreshTree();
         repaintView();
-        C.ui.notice('已清除 ' + n + ' 个文件夹图标');
+        C.ui.notice('已清除 ' + n + ' 个自定义图标');
       },
     });
 
@@ -2165,7 +2753,7 @@ module.exports = {
       { key: 'defaultIcon', label: '文件夹默认图标（Lucide 名称；留空则不装饰未单独设置的文件夹）', type: 'text', placeholder: 'folder' },
       { key: 'badge', label: '统一角标（最多 3 字符，留空不显示）', type: 'text' },
       { key: 'showTooltip', label: '悬停时显示文件夹名', type: 'boolean' },
-      { key: 'rulesEnabled', label: '按文件夹名自动配图标（名称规则）', type: 'boolean' },
+      { key: 'rulesEnabled', label: '按名称自动配图标（名称规则）', type: 'boolean' },
     ]);
 
     C.settings.onChange(async () => {
@@ -2179,7 +2767,7 @@ module.exports = {
       id: 'configured-count',
       text: () => {
         const n = Object.keys(cfg.folders).length;
-        return n ? n + ' 个文件夹已设图标' : '';
+        return n ? n + ' 个项目已设图标' : '';
       },
       title: '文件夹图标 · 点击打开总览',
       onClick: () => openView('icons'),

@@ -120,6 +120,29 @@ const check = (n, c, e) => results.push({ n, ok: !!c, e: e || '' });
   check('E 换搜索后旧监听不残留（结果已全量渲染）', n() === searched && searched < 120,
     searched + ' → ' + n());
 
+  /* F) 最近使用行独立于网格：清空搜索后点选，出现一行但不改变当前分批结果 */
+  const clearIn = document.querySelector('.fi-pop .fi-search');
+  clearIn.value = '';
+  clearIn.dispatchEvent(new dom.window.Event('input'));
+  await wait(120);
+  const firstCell = document.querySelector('.fi-pop .fi-cell');
+  const beforePick = n();
+  firstCell.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
+  await wait(80);
+  check('F 选图标后最近使用出现，网格分批不被重排',
+    n() === beforePick && beforePick === 120 &&
+    document.querySelectorAll('.fi-pop .fi-rcell').length === 1 &&
+    Array.isArray(store.config.recent) && store.config.recent.length === 1,
+    n() + ' / ' + document.querySelectorAll('.fi-pop .fi-rcell').length);
+
+  /* G) 关闭浮层：节点移除，滚动监听回收（再滚不报错、不再续批） */
+  document.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+  await wait(30);
+  check('G Esc 关闭后浮层移除', !document.querySelector('.fi-pop'));
+  document.dispatchEvent(new dom.window.Event('scroll'));
+  await wait(70);
+  check('G 关闭后滚动不再操作已销毁的网格', !document.querySelector('.fi-pop .fi-cell'));
+
   console.log('');
   let fail = 0;
   for (const r of results) {

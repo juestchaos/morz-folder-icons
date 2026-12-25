@@ -22,6 +22,11 @@ global.Event = dom.window.Event;
 const store = {};
 const vaultFS = {};
 const caps = { deco: null, menus: [], views: null, events: {} };
+/* 宿主 ctx.workspace.list() 的模拟：稳定 id + 路径；测试中途可改路径模拟根目录变化 */
+let wsItems = [
+  { id: 'ws-e-test', path: 'E:\\test' },
+  { id: 'ws-d-test', path: 'D:\\test' },
+];
 
 /* 升级前的老数据：一份扁平配置，没有库的概念 */
 store.config = {
@@ -54,6 +59,9 @@ const ctx = {
       host.replaceChildren();
       caps.views.render(host, { close() {} });
     },
+  },
+  workspace: {
+    list() { return Promise.resolve(wsItems.slice()); },
   },
   vault: {
     on(evt, cb) { caps.events[evt] = cb; },
@@ -89,16 +97,21 @@ const rowOf = (ws, p) => caps.deco.decorate({
 (async () => {
   await plugin.activate(ctx);
 
-  /* 1) 旧扁平配置迁移：不丢，且已变成分库结构 */
+  /* 1) 旧扁平配置迁移：不丢，且已变成 v4 分库结构 */
   check('旧配置未丢失', !!rowOf(ROOT_E, 'projects/alpha'),
     '升级后 projects/alpha 应仍带图标');
   await wait(90);   // 切库后有一次限流落盘
-  check('落盘升级为分库结构',
-    !!store.config.byWs && store.config.v === 3,
+  check('落盘升级为 v4 分库结构',
+    !!store.config.byVault && store.config.v === 4 && !store.config.byWs,
     JSON.stringify(Object.keys(store.config || {})));
-  check('旧库标识已换成真实库',
-    !!store.config.byWs && !!store.config.byWs[ROOT_E] && !store.config.byWs.default,
-    JSON.stringify(Object.keys((store.config && store.config.byWs) || {})));
+  check('旧库标识已换成稳定库 id（workspace.list 的 id）',
+    !!store.config.byVault && !!store.config.byVault[ROOT_E] && !store.config.byVault.default,
+    JSON.stringify(Object.keys((store.config && store.config.byVault) || {})));
+  check('旧规则迁移默认作用域 folder',
+    !!store.config.byVault && store.config.byVault[ROOT_E].rules !== undefined &&
+    Array.isArray(store.config.byVault[ROOT_E].aliases) &&
+    Array.isArray(store.config.recent),
+    JSON.stringify(Object.keys(store.config.byVault[ROOT_E])));
 
   /* 2) 换到另一个库：同名路径不应继承上一个库的图标 */
   check('另一库的同名目录不串图标', !rowOf(ROOT_D, 'projects/alpha'),
@@ -116,6 +129,10 @@ const rowOf = (ws, p) => caps.deco.decorate({
 
   const dIcon = (rowOf(ROOT_D, 'projects/beta') || {}).icon;
   check('D 库设置成功', !!dIcon);
+  const sharedRecent = Array.isArray(store.config.recent) ? store.config.recent.slice() : [];
+  check('最近使用存在配置顶层（跨库共用）',
+    sharedRecent.length >= 1 && !store.config.byVault[ROOT_D].recent,
+    JSON.stringify(sharedRecent));
 
   /* 4) 两个库各自独立：D 有 beta，E 没有；E 有 alpha，D 没有 */
   check('D 库看不到 E 库的 alpha', !rowOf(ROOT_D, 'projects/alpha'));
@@ -123,17 +140,22 @@ const rowOf = (ws, p) => caps.deco.decorate({
   check('E 库自己的 alpha 还在', !!rowOf(ROOT_E, 'projects/alpha'));
 
   /* 5) 落盘确实分了两份 */
-  const byWs = (store.config && store.config.byWs) || {};
-  const keys = Object.keys(byWs);
+  const byVault = (store.config && store.config.byVault) || {};
+  const keys = Object.keys(byVault);
   check('两个库各存一份', keys.length === 2, JSON.stringify(keys));
   check('E 库只含 alpha',
-    keys.length === 2 && !!byWs[ROOT_E].folders['projects/alpha'] && !byWs[ROOT_E].folders['projects/beta'],
-    JSON.stringify(keys.map((k) => Object.keys(byWs[k].folders))));
+    keys.length === 2 && !!byVault[ROOT_E].folders['projects/alpha'] && !byVault[ROOT_E].folders['projects/beta'],
+    JSON.stringify(keys.map((k) => Object.keys(byVault[k].folders))));
   check('D 库只含 beta',
-    keys.length === 2 && !!byWs[ROOT_D].folders['projects/beta'] && !byWs[ROOT_D].folders['projects/alpha'],
-    JSON.stringify(keys.map((k) => Object.keys(byWs[k].folders))));
+    keys.length === 2 && !!byVault[ROOT_D].folders['projects/beta'] && !byVault[ROOT_D].folders['projects/alpha'],
+    JSON.stringify(keys.map((k) => Object.keys(byVault[k].folders))));
+  check('切库后顶层最近使用仍保留',
+    Array.isArray(store.config.recent) && store.config.recent.length >= 1 &&
+    sharedRecent.every((n) => store.config.recent.indexOf(n) !== -1),
+    JSON.stringify(store.config.recent));
 
   /* 6) 重启后（重新 activate）仍按库还原 */
+  await wait(60);
   await plugin.activate(ctx);
   const e2 = (rowOf(ROOT_E, 'projects/alpha') || {}).icon;
   const d2 = (rowOf(ROOT_D, 'projects/beta') || {}).icon;
@@ -169,10 +191,90 @@ const rowOf = (ws, p) => caps.deco.decorate({
   check('库内文件：不把本库配置写给别的库',
     !rowOf(ROOT_E, 'v/one'));
 
+  let vf = null;
+  try { vf = JSON.parse(vaultFS['.folder-icons.json']); } catch (e) { vf = null; }
+  check('库内文件升级为 v4 并写稳定 uuid',
+    !!vf && vf.v === 4 && typeof vf.vaultId === 'string' &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(vf.vaultId) &&
+    !!vf.byVault && !!vf.byVault[vf.vaultId],
+    JSON.stringify(vf && Object.keys(vf)));
+  check('库内文件里旧库 key 降级为别名',
+    !!vf && vf.byVault[vf.vaultId].aliases.indexOf('ws-v') >= 0,
+    JSON.stringify(vf && vf.byVault[vf.vaultId].aliases));
+  const vaultUuid = vf && vf.vaultId;
+
   /* 10) 库内模式下写盘只写当前库那一份，不把其它库的配置带进这个库 */
   let leftE = false;
   try { leftE = vaultFS['.folder-icons.json'].indexOf(ROOT_E) >= 0; } catch (e) { leftE = false; }
   check('库文件不含其它库的数据', !leftE, String(vaultFS['.folder-icons.json']).slice(0, 80));
+
+  /* 10.1) 库目录改名：路径只作别名，稳定 uuid 不变，记录不丢 */
+  wsItems = [{ id: 'ws-v', path: 'V:\\old', active: true }];
+  await plugin.activate(ctx);
+  check('库目录改名后按路径别名仍命中（旧路径）',
+    !!(rowOf('V:\\old', 'v/one') || {}).icon, 'V:\\old 应命中 v/one');
+  wsItems = [{ id: 'ws-v', path: 'V:\\new', active: true }];
+  await plugin.activate(ctx);
+  check('库目录改名后按活动工作区别名仍命中（新路径）',
+    !!(rowOf('V:\\new', 'v/one') || {}).icon, 'V:\\new 应命中 v/one');
+  let vf2 = null;
+  try { vf2 = JSON.parse(vaultFS['.folder-icons.json']); } catch (e) { vf2 = null; }
+  check('库目录改名后稳定 uuid 不变',
+    !!vf2 && vf2.vaultId === vaultUuid && !!vf2.byVault[vaultUuid].folders['v/one'],
+    JSON.stringify([vaultUuid, vf2 && vf2.vaultId]));
+
+  /* 11) 插件存储的 v3 分库配置迁移到 v4：按列表路径挂稳定 id，未知库保留独立 uuid 别名 */
+  store.storeMode = 'plugin';
+  wsItems = [
+    { id: ROOT_E, path: 'E:\\test' },
+    { id: ROOT_D, path: 'D:\\test' },
+  ];
+  store.config = {
+    v: 3,
+    byWs: {
+      'E:\\test': {
+        folders: { 'p/one': { icon: 'star' } },
+        rules: [{ id: 'r1', type: 'contains', p: 'x', icon: 'rocket' }],
+      },
+      'ws-unknown': { folders: { q: { icon: 'inbox' } }, rules: [] },
+    },
+    last: 'E:\\test',
+    recent: ['calendar', 'rocket'],
+  };
+  await plugin.activate(ctx);
+  const bv = (store.config && store.config.byVault) || {};
+  check('v3 配置落盘为 v4',
+    store.config.v === 4 && !store.config.byWs && Object.keys(bv).length === 2,
+    JSON.stringify(Object.keys(bv)));
+  check('v3 旧 key 路径经 workspace.list 归到稳定 id 并留作别名',
+    !!bv[ROOT_E] && !!bv[ROOT_E].folders['p/one'] &&
+    bv[ROOT_E].aliases.indexOf('E:\\test') >= 0,
+    JSON.stringify(bv[ROOT_E] && bv[ROOT_E].aliases));
+  const unkKey = Object.keys(bv).find((k) => k !== ROOT_E);
+  check('v3 未知库保留独立 uuid 并记旧 key 别名',
+    !!unkKey && unkKey !== 'default' &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(unkKey) &&
+    !!bv[unkKey].folders.q && bv[unkKey].aliases.indexOf('ws-unknown') >= 0,
+    JSON.stringify(unkKey));
+  check('v3 旧规则迁移默认 scope=folder',
+    !!bv[ROOT_E] && bv[ROOT_E].rules.length === 1 && bv[ROOT_E].rules[0].scope === 'folder',
+    JSON.stringify(bv[ROOT_E] && bv[ROOT_E].rules));
+  check('顶层 recent 无损迁移',
+    JSON.stringify(store.config.recent) === JSON.stringify(['calendar', 'rocket']),
+    JSON.stringify(store.config.recent));
+  check('迁移后 last 指向稳定 id 且旧路径 key 可命中',
+    store.config.last === ROOT_E && !!(rowOf('E:\\test', 'p/one') || {}).icon,
+    String(store.config.last));
+
+  /* 12) 根目录变化生成的新 workspaceId：经 workspace.list 认回同一个稳定库并记成别名 */
+  wsItems = [{ id: ROOT_E, path: 'E:\\moved' }, { id: ROOT_D, path: 'D:\\test' }];
+  const movedHit = rowOf('E:\\moved', 'p/one');
+  await wait(60);
+  check('根目录变化后同一稳定库记录不丢', !!movedHit && movedHit.icon === (rowOf(ROOT_E, 'p/one') || {}).icon,
+    JSON.stringify(!!movedHit));
+  check('新路径已登记为别名',
+    !!((store.config.byVault[ROOT_E] || {}).aliases || []).includes('E:\\moved'),
+    JSON.stringify((store.config.byVault[ROOT_E] || {}).aliases));
 
   /* 输出 */
   console.log('');

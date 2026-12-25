@@ -17,10 +17,10 @@ global.DocumentFragment = dom.window.DocumentFragment;
 global.Event = dom.window.Event;
 
 const store = {};
-/* 配置落盘是 v3 的分库结构，测试统一用当前库那一份 */
+/* 配置落盘是 v4 的分库结构（byVault），测试统一用当前库那一份 */
 const curCfg = () => {
   const c = store.config;
-  if (c && c.byWs) return c.byWs[c.last] || { folders: {}, rules: [] };
+  if (c && c.byVault) return c.byVault[c.last] || { folders: {}, rules: [] };
   return c || { folders: {}, rules: [] };
 };
 const vaultFS = {};
@@ -78,6 +78,11 @@ const menuOf = (label) => caps.menus.find((m) => m.label.indexOf(label) === 0);
 (async () => {
   await plugin.activate(ctx);
 
+  check('右键菜单注册了文件入口（when:file）',
+    caps.menus.filter((m) => m.when === 'file').length === 2 &&
+    !!menuOf('设置文件图标') && !!menuOf('清除文件图标'),
+    caps.menus.map((m) => m.label + ':' + m.when).join(' / '));
+
   const ws = document.getElementById('workspace');
   const placeholderHTML = ws.innerHTML;
 
@@ -130,6 +135,9 @@ const menuOf = (label) => caps.menus.find((m) => m.label.indexOf(label) === 0);
   check('点选后浮层仍打开', !!document.querySelector('.fi-pop'));
   check('配置已写入', (curCfg().folders['notes/项目'] || {}).icon === 'calendar',
     JSON.stringify(curCfg().folders));
+  check('手动选择写入最近使用（置顶）',
+    Array.isArray(store.config.recent) && store.config.recent[0] === 'calendar',
+    JSON.stringify(store.config.recent));
   check('选中格有高亮', !!pop.querySelector('.fi-cell.on'));
   check('来源提示改为已单独设置', pop.querySelector('.fi-src') && pop.querySelector('.fi-src').textContent.indexOf('单独设置') >= 0, pop.querySelector('.fi-src') ? pop.querySelector('.fi-src').textContent : 'none');
 
@@ -182,13 +190,38 @@ const menuOf = (label) => caps.menus.find((m) => m.label.indexOf(label) === 0);
   await wait(20);
   check('点外部关闭浮层', !document.querySelector('.fi-pop'));
 
-  /* 6) Esc 关闭 */
+  /* 6) 最近使用 + Esc 关闭 */
   menuOf('设置文件夹图标').run({ workspaceId: 'ws1', path: 'notes/项目', name: '项目' });
   await wait(30);
   check('可再次打开', !!document.querySelector('.fi-pop'));
   check('重开时回显已选图标',
     !!document.querySelector('.fi-cell.on') &&
     document.querySelector('.fi-cell.on').dataset.name === 'calendar');
+  const recentRow = document.querySelector('.fi-pop .fi-recent');
+  check('无搜索词时顶部显示最近使用',
+    !!recentRow && recentRow.style.display !== 'none' &&
+    !!recentRow.querySelector('.fi-rcell[data-name="calendar"]'),
+    recentRow ? recentRow.textContent : 'none');
+  check('最近使用行不计入网格分批',
+    document.querySelectorAll('.fi-pop .fi-cell').length === 120 &&
+    document.querySelectorAll('.fi-pop .fi-rcell').length === 1,
+    document.querySelectorAll('.fi-pop .fi-cell').length + ' / ' + document.querySelectorAll('.fi-pop .fi-rcell').length);
+  const rSearch = document.querySelector('.fi-pop .fi-search');
+  rSearch.value = '会议';
+  rSearch.dispatchEvent(new dom.window.Event('input'));
+  await wait(250);
+  check('有搜索词时隐藏最近使用',
+    document.querySelector('.fi-pop .fi-recent').style.display === 'none' &&
+    document.querySelectorAll('.fi-pop .fi-rcell').length === 0);
+  rSearch.value = '';
+  rSearch.dispatchEvent(new dom.window.Event('input'));
+  await wait(250);
+  check('清空搜索词后最近使用恢复',
+    document.querySelector('.fi-pop .fi-recent').style.display !== 'none' &&
+    !!document.querySelector('.fi-pop .fi-rcell[data-name="calendar"]'));
+  check('恢复搜索词后网格仍回到首批 120',
+    document.querySelectorAll('.fi-pop .fi-cell').length === 120,
+    String(document.querySelectorAll('.fi-pop .fi-cell').length));
   document.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
   await wait(20);
   check('Esc 关闭浮层', !document.querySelector('.fi-pop'));
@@ -221,6 +254,8 @@ const menuOf = (label) => caps.menus.find((m) => m.label.indexOf(label) === 0);
   addBtn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
   await wait(80);
   check('新增规则写入配置', curCfg().rules.length === 1, JSON.stringify(curCfg().rules));
+  check('新增规则默认作用域 folder',
+    curCfg().rules[0].scope === 'folder', JSON.stringify(curCfg().rules[0]));
 
   /* 9.1) 规则行：图标要能点开挑选，而不是让人手填 lucide 名 */
   const ruleRow = () => ws.querySelector('.fi-row:not(.fi-row-head)');
@@ -228,6 +263,14 @@ const menuOf = (label) => caps.menus.find((m) => m.label.indexOf(label) === 0);
   check('规则行有图标名按钮', !!ruleRow().querySelector('.fi-namebtn'));
   check('规则行只剩关键词一个输入框', ruleRow().querySelectorAll('input').length === 1,
     String(ruleRow().querySelectorAll('input').length));
+  const scopeSel = ruleRow().querySelectorAll('select')[0];
+  check('规则行有作用域选择列', !!scopeSel &&
+    Array.from(scopeSel.options).map((o) => o.value).join('/') === 'folder/file/any' &&
+    scopeSel.value === 'folder',
+    scopeSel ? Array.from(scopeSel.options).map((o) => o.value).join('/') + '=' + scopeSel.value : 'none');
+  check('作用域列有独立列头',
+    ws.querySelector('.fi-row-head').children[1].textContent === '适用对象',
+    ws.querySelector('.fi-row-head').textContent);
   check('规则行有列头', !!ws.querySelector('.fi-row-head'),
     ws.querySelector('.fi-row-head') ? ws.querySelector('.fi-row-head').textContent : 'none');
   check('列头与数据行格子数一致（否则列宽会错位）',
@@ -258,6 +301,9 @@ const menuOf = (label) => caps.menus.find((m) => m.label.indexOf(label) === 0);
   await wait(220);
   check('选中后挑选浮层关闭', !document.querySelector('.fi-pop-pick'));
   check('规则图标已更新', curCfg().rules[0].icon === 'rocket', JSON.stringify(curCfg().rules[0]));
+  check('规则挑选图标也写入最近使用（置顶）',
+    Array.isArray(store.config.recent) && store.config.recent[0] === 'rocket',
+    JSON.stringify(store.config.recent));
   check('按钮回显新图标名',
     ruleRow().querySelector('.fi-namebtn').textContent.indexOf('rocket') >= 0,
     ruleRow().querySelector('.fi-namebtn').textContent);
@@ -273,6 +319,23 @@ const menuOf = (label) => caps.menus.find((m) => m.label.indexOf(label) === 0);
   check('规则只套中关键词命中的文件夹',
     !!dHit && dHit.icon.indexOf('<') === 0 && (!dMiss || dHit.icon !== dMiss.icon),
     JSON.stringify([!!dHit, !!dMiss]));
+
+  /* 作用域切换：folder → file 后只套文件（默认去扩展名）；再切回 folder */
+  const liveScope = ruleRow().querySelectorAll('select')[0];
+  liveScope.value = 'file';
+  liveScope.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  await wait(80);
+  check('作用域切换落盘为 file', curCfg().rules[0].scope === 'file', JSON.stringify(curCfg().rules[0]));
+  const dFileScope = caps.deco.decorate({ kind: 'file', path: 'notes/会议纪要.md', name: '会议纪要.md' });
+  const dDirAfter = caps.deco.decorate({ kind: 'directory', path: 'notes/会议', name: '会议' });
+  check('file 作用域规则命中文件 stem',
+    !!dFileScope && dFileScope.icon.indexOf('<') === 0, JSON.stringify(!!dFileScope));
+  check('file 作用域规则不命中文件夹', dDirAfter === null, JSON.stringify(dDirAfter));
+  liveScope.value = 'folder';
+  liveScope.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  await wait(80);
+  check('作用域可切回 folder',
+    curCfg().rules[0].scope === 'folder' && !!caps.deco.decorate({ kind: 'directory', path: 'notes/会议', name: '会议' }));
 
   /* 取消按钮不该改配置 */
   ruleRow().querySelector('.fi-namebtn').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
@@ -291,13 +354,91 @@ const menuOf = (label) => caps.menus.find((m) => m.label.indexOf(label) === 0);
   await wait(50);
   check('总览列出已配置文件夹', ws.querySelectorAll('.fi-cell').length === 1);
 
+  /* 10.1) 文件图标：右键入口、同一浮层、与文件夹共用路径表 */
+  const clearFileMenu = menuOf('清除文件图标');
+  check('未设文件图标时清除入口禁用',
+    clearFileMenu.enabled({ workspaceId: 'ws1', path: 'notes/项目/a.md' }) === false);
+  menuOf('设置文件图标').run({ workspaceId: 'ws1', path: 'notes/项目/a.md', name: 'a.md' });
+  await wait(40);
+  const fpop = document.querySelector('.fi-pop');
+  check('文件右键打开选择浮层', !!fpop && !!fpop.querySelector('.fi-pop-head .nm') &&
+    fpop.querySelector('.fi-pop-head .nm').textContent === 'a.md');
+  check('文件浮层来源提示未设置',
+    !!fpop && !!fpop.querySelector('.fi-src') && fpop.querySelector('.fi-src').textContent.indexOf('未设置') >= 0,
+    fpop && fpop.querySelector('.fi-src') ? fpop.querySelector('.fi-src').textContent : 'none');
+  const fSearch = fpop.querySelector('.fi-search');
+  fSearch.value = 'star';
+  fSearch.dispatchEvent(new dom.window.Event('input'));
+  await wait(250);
+  const starCell = Array.from(fpop.querySelectorAll('.fi-cell')).find((b) => b.dataset.name === 'star');
+  check('文件选择面板搜索命中 star', !!starCell);
+  if (starCell) starCell.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
+  await wait(150);
+  check('文件图标写入同一张路径表',
+    (curCfg().folders['notes/项目/a.md'] || {}).icon === 'star',
+    JSON.stringify(curCfg().folders['notes/项目/a.md']));
+  const dFileRow = caps.deco.decorate({ kind: 'file', path: 'notes/项目/a.md', name: 'a.md' });
+  const dFolderRow = caps.deco.decorate({ kind: 'directory', path: 'notes/项目', name: '项目' });
+  check('文件行装饰生效', !!dFileRow && dFileRow.icon.indexOf('<') === 0);
+  /* 前置步骤给 notes/项目 设过 #60a5fa：文件行不得继承文件夹颜色，文件夹自己的颜色保留，别的项不被带色 */
+  check('文件行不继承文件夹颜色且不串到别的项',
+    !!dFileRow && !!dFolderRow &&
+    !('color' in dFileRow) &&
+    dFolderRow.color === '#60a5fa' &&
+    (() => {
+      const dOther = caps.deco.decorate({ kind: 'directory', path: 'notes/会议', name: '会议' });
+      return !!dOther && !('color' in dOther);
+    })(),
+    JSON.stringify([dFileRow && dFileRow.color, dFolderRow && dFolderRow.color]));
+  document.body.dispatchEvent(new dom.window.MouseEvent('mousedown', { bubbles: true }));
+  await wait(30);
+  check('清除文件入口在有记录时可用',
+    clearFileMenu.enabled({ workspaceId: 'ws1', path: 'notes/项目/a.md' }) === true);
+  await clearFileMenu.run({ workspaceId: 'ws1', path: 'notes/项目/a.md' });
+  await wait(80);
+  check('清除文件图标生效',
+    !curCfg().folders['notes/项目/a.md'] &&
+    caps.deco.decorate({ kind: 'file', path: 'notes/项目/a.md', name: 'a.md' }) === null);
+
+  /* 10.2) 最近使用：去重置顶、限长 12、选择面板顶部一行 */
+  menuOf('设置文件夹图标').run({ workspaceId: 'ws1', path: 'notes/recent', name: 'recent' });
+  await wait(40);
+  const rp = document.querySelector('.fi-pop');
+  const rIn = rp.querySelector('.fi-search');
+  /* 13 个都在 src/lucide-icons.json 里的图标：依次使用后最早的 house 应被挤出前 12 */
+  const seq = ['house', 'heart', 'bell', 'book', 'audio-lines', 'camera', 'image', 'file',
+    'inbox', 'star', 'rocket', 'calendar', 'folder'];
+  for (let i = 0; i < seq.length; i++) {
+    const nm = seq[i];
+    rIn.value = nm;
+    rIn.dispatchEvent(new dom.window.Event('input'));
+    await wait(20);
+    const cell = Array.from(rp.querySelectorAll('.fi-cell')).find((b) => b.dataset.name === nm);
+    if (cell) cell.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
+    await wait(30);
+  }
+  const recNow = store.config.recent;
+  check('最近使用去重置顶且最多 12 个',
+    Array.isArray(recNow) && recNow.length === 12 && recNow[0] === 'folder' &&
+    new Set(recNow).size === 12 && recNow.indexOf('house') === -1,
+    JSON.stringify(recNow));
+  rIn.value = '';
+  rIn.dispatchEvent(new dom.window.Event('input'));
+  await wait(20);
+  const rcells = Array.from(rp.querySelectorAll('.fi-rcell'));
+  check('最近使用顶栏展示 12 个且最新置顶',
+    rcells.length === 12 && rcells[0].dataset.name === 'folder',
+    rcells.slice(0, 3).map((b) => b.dataset.name).join(',') + ' / ' + rcells.length);
+  document.body.dispatchEvent(new dom.window.MouseEvent('mousedown', { bubbles: true }));
+  await wait(30);
+
   /* 11) 数据页：存储内容可见 */
   const dataTab = Array.from(ws.querySelectorAll('.fi-tab')).find((b) => b.textContent === '数据');
   dataTab.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
   await wait(60);
   const code = ws.querySelector('.fi-code');
   check('数据页展示 JSON', !!code && code.textContent.indexOf('notes/项目') >= 0, code ? code.textContent.slice(0, 40) : 'none');
-  check('数据页含版本号 v', !!code && code.textContent.indexOf('"v": 3') >= 0);
+  check('数据页含版本号 v', !!code && code.textContent.indexOf('"v": 4') >= 0);
   const ta = ws.querySelector('.fi-code-input');
   ta.value = JSON.stringify({ folders: { 'a/b': { icon: 'star' }, 'bad': { icon: 'no-such-icon' } } });
   const impBtn = Array.from(ws.querySelectorAll('.fi-btn')).find((b) => b.textContent === '恢复');
@@ -322,11 +463,18 @@ const menuOf = (label) => caps.menus.find((m) => m.label.indexOf(label) === 0);
   check('切到库内文件后写盘', !!vaultFS['.folder-icons.json'], JSON.stringify(Object.keys(vaultFS)));
   let fileData = null;
   try { fileData = JSON.parse(vaultFS['.folder-icons.json']); } catch (e) { fileData = null; }
-  check('库文件是分库结构 v3', !!fileData && fileData.v === 3 && !!fileData.byWs, JSON.stringify(fileData && Object.keys(fileData)));
-  check('库文件内容与当前设置一致', !!fileData && JSON.stringify(fileData.byWs).indexOf('a/b') >= 0, String(vaultFS['.folder-icons.json']).slice(0, 80));
+  check('库文件是分库结构 v4 且带稳定 uuid',
+    !!fileData && fileData.v === 4 && !!fileData.byVault &&
+    typeof fileData.vaultId === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(fileData.vaultId),
+    JSON.stringify(fileData && Object.keys(fileData)));
+  check('库文件只写当前库一份', !!fileData && Object.keys(fileData.byVault).length === 1 &&
+    fileData.last === fileData.vaultId && !!fileData.byVault[fileData.vaultId],
+    JSON.stringify(fileData && Object.keys(fileData.byVault || {})));
+  check('库文件内容与当前设置一致', !!fileData && JSON.stringify(fileData.byVault).indexOf('a/b') >= 0, String(vaultFS['.folder-icons.json']).slice(0, 80));
   check('切换后选中态更新', segOn() === '库内文件', String(segOn()));
 
   /* 14) 库内模式下的后续改动要同步进文件 */
+  const vaultId0 = fileData && fileData.vaultId;
   const beforeTxt = vaultFS['.folder-icons.json'];
   menuOf('设置文件夹图标').run({ workspaceId: 'ws1', path: 'x/y', name: 'y' });
   await wait(60);
@@ -335,6 +483,10 @@ const menuOf = (label) => caps.menus.find((m) => m.label.indexOf(label) === 0);
   check('库内模式下改动同步到文件',
     vaultFS['.folder-icons.json'] !== beforeTxt && vaultFS['.folder-icons.json'].indexOf('x/y') >= 0,
     String(vaultFS['.folder-icons.json']).slice(0, 60));
+  let fileData2 = null;
+  try { fileData2 = JSON.parse(vaultFS['.folder-icons.json']); } catch (e) { fileData2 = null; }
+  check('后续写盘沿用同一个稳定 uuid', !!fileData2 && fileData2.vaultId === vaultId0,
+    JSON.stringify([vaultId0, fileData2 && fileData2.vaultId]));
   document.body.dispatchEvent(new dom.window.MouseEvent('mousedown', { bubbles: true }));
   await wait(40);
 

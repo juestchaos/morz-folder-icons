@@ -1,8 +1,15 @@
 {
-  "id": "folder-icons",
-  "name": "文件夹图标",
-  "version": "1.0.1",
-  "description": "给文件树的文件和文件夹设置图标：右键设置、可搜索（支持中文）、内置 2102 个 Lucide 图标与 199 个表情、按名称规则批量匹配、最近使用置顶",
+  "id": "morz.folder-icons",
+  "name": "File & Folder Icons",
+  "nameI18n": {
+    "zh": "文件与文件夹图标"
+  },
+  "version": "1.0.2",
+  "description": "Set Lucide icons or emoji on files and folders in the file tree: right-click to pick, search in English or Chinese, name rules, and recently used icons",
+  "descriptionI18n": {
+    "zh": "给文件树的文件和文件夹设置图标：右键设置、可搜索（支持中文）、内置 2102 个 Lucide 图标与 199 个表情、按名称规则批量匹配、最近使用置顶"
+  },
+  "category": "files",
   "author": "PKMer",
   "sdk": 1,
   "permissions": [

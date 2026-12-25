@@ -1,20 +1,20 @@
 # 发布到 Morz 插件市场
 
-## 发布状态：已上架（待扫描收录）
+## 发布状态：v1.0.2 已发布
 
 | 项 | 结果 |
 |---|---|
 | 仓库 | https://github.com/juestchaos/morz-folder-icons （public） |
-| 分支 / Tag | `main` / `v1.0.0`（annotated，与 `manifest.version` 一致） |
-| Release | https://github.com/juestchaos/morz-folder-icons/releases/tag/v1.0.0 |
+| 分支 / Tag | `main` / `v1.0.2`（与 `manifest.version` 一致） |
+| Release | https://github.com/juestchaos/morz-folder-icons/releases/tag/v1.0.2 |
 | Topic | `morz-plugin`（另有 `morz`、`markdown`、`productivity`） |
-| 字节校验 | tag 内 `main.js` 381358 B、`manifest.json` 388 B，与本地 sha256 一致 |
-| 作者 / 本地目录 | `pkmer` / `morz-folder-icons` |
+| 字节校验 | `release.sh` 发布后逐字节比对 tag 内 `main.js` / `manifest.json` |
+| 作者 / 插件 id | `PKMer` / `morz.folder-icons` |
 | 待完成 | 官方扫描器每日 03:00 UTC 收录，最长约 24h 后出现在插件市场 |
 
 自测安装：Morz → 设置 → 第三方插件 → **从仓库安装…** → 输入 `juestchaos/morz-folder-icons`。
 
-一键发布脚本见 `publish-remote.sh`（读取 `../.github-token`，push 用 `http.extraheader` 注入凭据，token 不进 remote URL）。
+一键发布脚本见 `release.sh`（版本取 `manifest.json`，说明取 `RELEASE_NOTES.md`；凭据用 `GITHUB_TOKEN` 或 `../.github-token`，push 走 `http.extraheader`，token 不进 remote URL）。
 
 ---
 
@@ -27,7 +27,7 @@ Morz 用 **DSH 自发布**模式：作者给 GitHub 仓库打 topic 标签即可
 |---|---|---|
 | `manifest.json` 的 `author` | `"local"` | ✅ `"pkmer"` |
 | GitHub 仓库名 | — | ✅ `morz-folder-icons`（本地目录已同名） |
-| `manifest.id` | `folder-icons` | 保持不动——它是市场主键，改了等于换一个插件，已装用户的配置会失联 |
+| `manifest.id` | `folder-icons` | 1.0.2 起改为 `morz.folder-icons`——官方发布教程用 `morz.my-plugin` 式点号前缀，安装后目录同前缀；代价是旧 id 的插件数据要导出再恢复 |
 
 ## 二、三步上架
 

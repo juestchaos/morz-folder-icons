@@ -276,6 +276,30 @@ const rowOf = (ws, p) => caps.deco.decorate({
     !!((store.config.byVault[ROOT_E] || {}).aliases || []).includes('E:\\moved'),
     JSON.stringify((store.config.byVault[ROOT_E] || {}).aliases));
 
+  /* 13) 表情图标同样按库隔离，最近使用跨库共用 */
+  menuOf('设置文件夹图标').run({ workspaceId: ROOT_D, path: 'emoji/d', name: 'd' });
+  await wait(60);
+  const epop = document.querySelector('.fi-pop');
+  const ein = epop && epop.querySelector('.fi-search');
+  if (ein) {
+    ein.value = '😀';
+    ein.dispatchEvent(new dom.window.Event('input'));
+    await wait(40);
+    const ecell = Array.from(epop.querySelectorAll('.fi-cell')).find((b) => b.dataset.name === 'emoji:😀');
+    if (ecell) ecell.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
+    await wait(120);
+  }
+  document.body.dispatchEvent(new dom.window.MouseEvent('mousedown', { bubbles: true }));
+  await wait(60);
+  check('D 库可用表情图标',
+    ((store.config.byVault[ROOT_D] || {}).folders['emoji/d'] || {}).icon === 'emoji:😀' &&
+    (rowOf(ROOT_D, 'emoji/d') || {}).icon.indexOf('😀') >= 0,
+    JSON.stringify((store.config.byVault[ROOT_D] || {}).folders['emoji/d']));
+  check('表情图标不串到另一个库', !rowOf(ROOT_E, 'emoji/d'));
+  check('表情图标进入顶层最近使用',
+    Array.isArray(store.config.recent) && store.config.recent[0] === 'emoji:😀',
+    JSON.stringify(store.config.recent.slice(0, 3)));
+
   /* 输出 */
   console.log('');
   let fail = 0;

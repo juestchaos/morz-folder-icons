@@ -507,6 +507,208 @@ const menuOf = (label) => caps.menus.find((m) => m.label.indexOf(label) === 0);
   check('从库文件恢复成功', !!curCfg().folders['btn/only'],
     JSON.stringify(Object.keys(curCfg().folders)));
 
+  /* 17) 表情图标：搜索中文名 / 英文关键词 / 字符本身，选中写入 emoji: 名字 */
+  menuOf('设置文件夹图标').run({ workspaceId: 'ws1', path: 'emoji/测试', name: '测试' });
+  await wait(40);
+  const epop = document.querySelector('.fi-pop');
+  check('表情：浮层默认仍是图标网格（首批 120）',
+    !!epop && epop.querySelectorAll('.fi-cell').length === 120,
+    epop ? String(epop.querySelectorAll('.fi-cell').length) : 'none');
+  const esearch = epop.querySelector('.fi-search');
+  esearch.value = '火箭';
+  esearch.dispatchEvent(new dom.window.Event('input'));
+  await wait(250);
+  check('表情：中文名「火箭」命中 🚀',
+    Array.from(epop.querySelectorAll('.fi-cell')).some((b) => b.dataset.name === 'emoji:🚀'),
+    Array.from(epop.querySelectorAll('.fi-cell')).slice(0, 4).map((b) => b.dataset.name).join(','));
+  esearch.value = 'happy';
+  esearch.dispatchEvent(new dom.window.Event('input'));
+  await wait(250);
+  check('表情：英文关键词 happy 命中 😀',
+    Array.from(epop.querySelectorAll('.fi-cell')).some((b) => b.dataset.name === 'emoji:😀'),
+    Array.from(epop.querySelectorAll('.fi-cell')).slice(0, 4).map((b) => b.dataset.name).join(','));
+  esearch.value = '😀';
+  esearch.dispatchEvent(new dom.window.Event('input'));
+  await wait(250);
+  const emojiCell = Array.from(epop.querySelectorAll('.fi-cell')).find((b) => b.dataset.name === 'emoji:😀');
+  check('表情：搜索 emoji 字符本身命中 😀 且用真实字符渲染',
+    !!emojiCell && !!emojiCell.querySelector('.fi-emoji') &&
+    emojiCell.querySelector('.fi-emoji').textContent === '😀' && !emojiCell.querySelector('svg'),
+    emojiCell ? emojiCell.textContent : 'none');
+  if (emojiCell) emojiCell.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
+  await wait(150);
+  check('选中表情写入 emoji: 名字',
+    (curCfg().folders['emoji/测试'] || {}).icon === 'emoji:😀',
+    JSON.stringify(curCfg().folders['emoji/测试']));
+  check('选中表情进入最近使用并置顶',
+    Array.isArray(store.config.recent) && store.config.recent[0] === 'emoji:😀',
+    JSON.stringify(store.config.recent));
+  check('来源提示显示表情真实字符',
+    !!epop.querySelector('.fi-src .fi-emoji') &&
+    epop.querySelector('.fi-src .fi-emoji').textContent === '😀');
+  const dEmojiSvg = caps.deco.decorate({ kind: 'directory', path: 'emoji/测试', name: '测试' });
+  check('装饰结果：默认 svg 档返回 <text> 表情片段',
+    !!dEmojiSvg && dEmojiSvg.icon.indexOf('<text ') === 0 && dEmojiSvg.icon.indexOf('😀') >= 0,
+    dEmojiSvg ? dEmojiSvg.icon : 'null');
+
+  /* 最近使用一行同时容纳 Lucide 与 emoji（清空搜索词后显示） */
+  esearch.value = '';
+  esearch.dispatchEvent(new dom.window.Event('input'));
+  await wait(250);
+  const eRecentCell = epop.querySelector('.fi-recent .fi-rcell[data-name="emoji:😀"]');
+  check('最近使用一行同时容纳 Lucide 与 emoji',
+    !!eRecentCell && !!eRecentCell.querySelector('.fi-emoji') &&
+    eRecentCell.querySelector('.fi-emoji').textContent === '😀' && !eRecentCell.querySelector('svg') &&
+    epop.querySelectorAll('.fi-recent .fi-rcell svg').length >= 1,
+    epop.querySelector('.fi-recent') ? epop.querySelector('.fi-recent').textContent : 'none');
+
+  /* 18) 「表情」分区：无搜索词即可翻到，保持分批渲染与续批 */
+  const emojiTabBtn = epop.querySelector('.fi-fbtn[data-mode="emoji"]');
+  check('选择面板有「表情」分区按钮',
+    !!emojiTabBtn && !!epop.querySelector('.fi-fbtn[data-mode="lucide"]'));
+  if (emojiTabBtn) emojiTabBtn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
+  await wait(60);
+  const eCells1 = epop.querySelectorAll('.fi-cell');
+  check('无搜索词切到表情分区：首批 120 个且全是真实字符',
+    eCells1.length === 120 &&
+    Array.from(eCells1).every((b) => b.dataset.name.indexOf('emoji:') === 0) &&
+    epop.querySelectorAll('.fi-cell .fi-emoji').length === eCells1.length &&
+    epop.querySelectorAll('.fi-cell .fi-svg svg').length === 0,
+    eCells1.length + ' / emoji=' + epop.querySelectorAll('.fi-cell .fi-emoji').length);
+  const eMore = Array.from(epop.querySelectorAll('.fi-body .fi-empty'))
+    .find((d) => d.textContent.indexOf('滚动加载更多') >= 0);
+  if (eMore) eMore.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
+  await wait(40);
+  check('表情分区可续批且全部仍是表情',
+    epop.querySelectorAll('.fi-cell').length > 120 &&
+    Array.from(epop.querySelectorAll('.fi-cell')).every((b) => b.dataset.name.indexOf('emoji:') === 0),
+    String(epop.querySelectorAll('.fi-cell').length));
+  document.body.dispatchEvent(new dom.window.MouseEvent('mousedown', { bubbles: true }));
+  await wait(30);
+
+  /* 19) 文件也能用表情；角标按字素簇安全截断；颜色语义不变 */
+  menuOf('设置文件图标').run({ workspaceId: 'ws1', path: 'emoji/文件.md', name: '文件.md' });
+  await wait(40);
+  const fpop2 = document.querySelector('.fi-pop');
+  const fSearch2 = fpop2.querySelector('.fi-search');
+  fSearch2.value = 'emoji:😀';
+  fSearch2.dispatchEvent(new dom.window.Event('input'));
+  await wait(250);
+  const fEmojiCell = Array.from(fpop2.querySelectorAll('.fi-cell')).find((b) => b.dataset.name === 'emoji:😀');
+  if (fEmojiCell) fEmojiCell.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
+  await wait(150);
+  check('文件行也能选表情',
+    (curCfg().folders['emoji/文件.md'] || {}).icon === 'emoji:😀',
+    JSON.stringify(curCfg().folders['emoji/文件.md']));
+  const fDeco = caps.deco.decorate({ kind: 'file', path: 'emoji/文件.md', name: '文件.md' });
+  check('文件行装饰为 <text> 表情片段',
+    !!fDeco && fDeco.icon.indexOf('<text ') === 0 && fDeco.icon.indexOf('😀') >= 0,
+    fDeco ? fDeco.icon : 'null');
+  const fColorIn = fpop2.querySelectorAll('.fi-in')[0];
+  const fBadgeIn = fpop2.querySelectorAll('.fi-in')[1];
+  fColorIn.value = '#22c55e';
+  fColorIn.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  await wait(80);
+  fBadgeIn.value = '😀😎🎉🚀';
+  fBadgeIn.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  await wait(80);
+  check('角标按字素簇截断：4 个 emoji 只留 3 个完整字素',
+    (curCfg().folders['emoji/文件.md'] || {}).badge === '😀😎🎉',
+    JSON.stringify((curCfg().folders['emoji/文件.md'] || {}).badge));
+  const family = '👨‍👩‍👧‍👦';
+  fBadgeIn.value = family;
+  fBadgeIn.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+  await wait(80);
+  check('角标不拆开组合表情（ZWJ 家庭完整保留）',
+    (curCfg().folders['emoji/文件.md'] || {}).badge === family,
+    JSON.stringify((curCfg().folders['emoji/文件.md'] || {}).badge));
+  const fDecoBadge = caps.deco.decorate({ kind: 'file', path: 'emoji/文件.md', name: '文件.md' });
+  const dNoColor = caps.deco.decorate({ kind: 'directory', path: 'emoji/测试', name: '测试' });
+  check('emoji 记录不改颜色语义（自己的颜色保留、别的项不继承）',
+    !!fDecoBadge && fDecoBadge.color === '#22c55e' && fDecoBadge.badge === family &&
+    !!dNoColor && !('color' in dNoColor),
+    JSON.stringify({ color: fDecoBadge && fDecoBadge.color, other: dNoColor && dNoColor.color }));
+  document.body.dispatchEvent(new dom.window.MouseEvent('mousedown', { bubbles: true }));
+  await wait(30);
+
+  /* 20) 表情名的配置清洗 / 导入导出 / 规则行显示 */
+  const dataTab2 = Array.from(ws.querySelectorAll('.fi-tab')).find((b) => b.textContent === '数据');
+  dataTab2.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
+  await wait(60);
+  const ta2 = ws.querySelector('.fi-code-input');
+  ta2.value = JSON.stringify({
+    folders: {
+      'imp/ok': { icon: 'emoji:😀', color: '#60a5fa', badge: '😀😎🎉🚀' },
+      'imp/family': { icon: 'emoji:🚀', badge: family },
+      'imp/lucide': { icon: 'star' },
+      'imp/empty': { icon: 'emoji:' },
+      'imp/text': { icon: 'emoji:abc' },
+      'imp/mixed': { icon: 'emoji:😀<script>' },
+      'imp/plain': { icon: '任意字符串' },
+      'imp/noicon': { color: '#fff' },
+    },
+    rules: [
+      { id: 'er1', type: 'contains', p: '表情', icon: 'emoji:🚀', scope: 'any' },
+      { id: 'er2', type: 'contains', p: '坏', icon: 'emoji:bad', scope: 'folder' },
+      { id: 'er3', type: 'contains', p: '坏2', icon: 'not-an-icon', scope: 'folder' },
+      { id: 'er4', type: 'contains', p: '普通', icon: 'star', scope: 'folder' },
+    ],
+    recent: ['emoji:😀', 'star', 'emoji:bad', 'emoji:', 'emoji:😀', 'emoji:🚀', 'emoji:😀<x>'],
+  });
+  const impBtn2 = Array.from(ws.querySelectorAll('.fi-btn')).find((b) => b.textContent === '恢复');
+  impBtn2.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
+  await wait(180);
+  const fAfter = curCfg().folders;
+  const rAfter = curCfg().rules;
+  const recAfter = store.config.recent;
+  check('导入清洗：合法 emoji 记录保留（文件夹 + 文件）',
+    (fAfter['imp/ok'] || {}).icon === 'emoji:😀' && (fAfter['imp/family'] || {}).icon === 'emoji:🚀' &&
+    (fAfter['imp/lucide'] || {}).icon === 'star' && !fAfter['imp/noicon'],
+    JSON.stringify(Object.keys(fAfter)));
+  check('导入清洗：非法/空 emoji 名与任意字符串被丢弃',
+    !fAfter['imp/empty'] && !fAfter['imp/text'] && !fAfter['imp/mixed'] && !fAfter['imp/plain'],
+    JSON.stringify(Object.keys(fAfter)));
+  check('导入清洗：emoji 记录保留颜色与字素簇安全角标',
+    (fAfter['imp/ok'] || {}).color === '#60a5fa' &&
+    (fAfter['imp/ok'] || {}).badge === '😀😎🎉' &&
+    (fAfter['imp/family'] || {}).badge === family,
+    JSON.stringify([fAfter['imp/ok'], fAfter['imp/family']]));
+  check('导入清洗：规则放行 emoji 并丢弃非法图标名',
+    rAfter.length === 2 && rAfter.some((r) => r.icon === 'emoji:🚀' && r.scope === 'any') &&
+    rAfter.some((r) => r.icon === 'star') &&
+    !rAfter.some((r) => r.icon === 'emoji:bad' || r.icon === 'not-an-icon'),
+    JSON.stringify(rAfter));
+  check('最近使用过滤：保留合法 emoji 与 Lucide、丢弃非法并去重',
+    Array.isArray(recAfter) && recAfter[0] === 'emoji:😀' && recAfter[1] === 'star' &&
+    recAfter[2] === 'emoji:🚀' && recAfter.length === 3,
+    JSON.stringify(recAfter));
+  const codeAfter = ws.querySelector('.fi-code');
+  const outTxt = codeAfter ? codeAfter.textContent : '';
+  check('导出快照包含 emoji 图标名且不含被清洗的脏值',
+    outTxt.indexOf('"emoji:😀"') >= 0 && outTxt.indexOf('"emoji:🚀"') >= 0 &&
+    outTxt.indexOf('emoji:bad') < 0 && outTxt.indexOf('emoji:abc') < 0 && outTxt.indexOf('任意字符串') < 0,
+    outTxt.slice(0, 80));
+
+  /* 规则行显示 emoji；规则命中的文件夹与文件都得到表情装饰 */
+  const rulesTab2 = Array.from(ws.querySelectorAll('.fi-tab')).find((b) => b.textContent === '名称规则');
+  rulesTab2.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
+  await wait(60);
+  const erow = Array.from(ws.querySelectorAll('.fi-row:not(.fi-row-head)')).find((r) => {
+    const btn = r.querySelector('.fi-namebtn');
+    return btn && btn.textContent.indexOf('🚀') >= 0;
+  });
+  check('名称规则行显示 emoji 字符与真实预览',
+    !!erow && !!erow.querySelector('.fi-iconbtn .fi-emoji') &&
+    erow.querySelector('.fi-iconbtn .fi-emoji').textContent === '🚀' &&
+    !erow.querySelector('.fi-iconbtn svg'),
+    erow ? erow.querySelector('.fi-namebtn').textContent : 'none');
+  const dRuleFolder = caps.deco.decorate({ kind: 'directory', path: 'emoji/表情目录', name: '表情目录' });
+  const dRuleFile = caps.deco.decorate({ kind: 'file', path: 'emoji/表情文件.md', name: '表情文件.md' });
+  check('规则里的 emoji 同时作用于文件夹与文件',
+    !!dRuleFolder && !!dRuleFile && dRuleFolder.icon === dRuleFile.icon &&
+    dRuleFolder.icon.indexOf('<text ') === 0 && dRuleFolder.icon.indexOf('🚀') >= 0,
+    JSON.stringify([!!dRuleFolder, !!dRuleFile]));
+
   /* 输出 */
   console.log('');
   let fail = 0;

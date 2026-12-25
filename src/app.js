@@ -43,7 +43,7 @@ let wsDiag = { entryWs: null };     // entry 是否带 workspaceId：null 未知
 let wsRepaint = false;              // 装饰过程中途切了库，需要补一次重绘
 let ui = {
   enabled: true, defaultIcon: '', badge: '',
-  showTooltip: true, rulesEnabled: true,
+  showTooltip: true, rulesEnabled: true, emojiDisplay: 'svg',
 };
 
 let decoHandle = null;
@@ -63,12 +63,334 @@ let pointer = { x: 0, y: 0 };
 
 /* ---------------- 图标渲染 ---------------- */
 
+/* 内置表情表：一等图标源，不联网、不依赖外部数据。
+ * 每条：[emoji 字符, 中文名, 英文关键词, 近义 Lucide 回退名(可缺省)]
+ * 图标名统一存成 "emoji:<字符>"；装饰时只查一次对象，保持同步 O(1)。 */
+const EMOJI_GROUPS = [
+  ['表情', [
+    ['😀', '咧嘴笑', 'grin happy smile face', 'drama'],
+    ['😃', '开心笑', 'happy grin joy face', 'drama'],
+    ['😄', '大笑', 'laugh joy happy face', 'drama'],
+    ['😁', '露齿笑', 'grin teeth happy face', 'drama'],
+    ['😂', '笑哭', 'tears joy laugh cry face', 'drama'],
+    ['🤣', '笑翻', 'rofl rolling laugh face', 'drama'],
+    ['😊', '微笑', 'smile blush happy face', 'heart'],
+    ['😇', '天使', 'angel halo innocent face', 'sparkles'],
+    ['🙂', '轻微微笑', 'slight smile face', 'sparkles'],
+    ['😉', '眨眼', 'wink face', 'drama'],
+    ['😍', '花痴', 'love heart eyes face', 'heart'],
+    ['😘', '飞吻', 'kiss love face', 'heart'],
+    ['😜', '吐舌眨眼', 'wink tongue playful face', 'drama'],
+    ['🤔', '思考', 'think thinking face', 'brain'],
+    ['🤨', '挑眉', 'raised eyebrow skeptical face', 'eye'],
+    ['😐', '无表情', 'neutral meh face', 'eye'],
+    ['😴', '困', 'sleep sleepy tired face', 'moon'],
+    ['😎', '酷', 'cool sunglasses face', 'glasses'],
+    ['🥳', '庆祝', 'party celebrate face', 'party-popper'],
+    ['😭', '大哭', 'cry sad tears face', 'cloud-rain'],
+    ['😡', '生气', 'angry mad rage face', 'flame'],
+    ['😱', '惊恐', 'shock scream fear face', 'ghost'],
+    ['🤯', '爆炸头', 'explode mind blown face', 'zap'],
+    ['🥶', '冷', 'cold freezing face', 'snowflake'],
+    ['🥵', '热', 'hot sweating face', 'flame'],
+    ['🤒', '生病', 'sick ill fever face', 'thermometer'],
+    ['🫠', '融化脸', 'melt melting face'],
+    ['👻', '鬼', 'ghost boo face', 'ghost'],
+    ['💀', '骷髅', 'skull dead face', 'skull'],
+    ['🤖', '机器人', 'robot bot face', 'bot'],
+  ]],
+  ['手势与人物', [
+    ['👍', '赞', 'thumb up thumbs-up like good', 'thumbs-up'],
+    ['👎', '踩', 'thumb down thumbs-down dislike bad', 'thumbs-down'],
+    ['👏', '鼓掌', 'clap applause hands', 'hand'],
+    ['🙏', '拜托', 'pray thanks please hands', 'hand-heart'],
+    ['👌', '好的', 'ok okay hand', 'circle-check'],
+    ['✌️', '胜利', 'victory peace two fingers', 'hand'],
+    ['👋', '挥手', 'wave hello bye hand', 'hand'],
+    ['💪', '肌肉', 'muscle strong biceps', 'biceps-flexed'],
+    ['🤝', '握手', 'handshake deal agree', 'handshake'],
+    ['🙌', '举手庆祝', 'raise hands hooray', 'hand'],
+    ['🤞', '交叉手指', 'fingers crossed luck', 'hand'],
+    ['👊', '碰拳', 'fist bump punch', 'hand'],
+    ['✋', '举手', 'hand stop highfive', 'hand'],
+    ['👀', '眼睛', 'eyes look see watch', 'eye'],
+    ['🧠', '大脑', 'brain think smart', 'brain'],
+    ['👶', '宝宝', 'baby child kid', 'baby'],
+    ['🧑', '人', 'person adult human', 'user'],
+    ['👥', '人群', 'people users group team', 'users'],
+    ['🧑‍💻', '程序员', 'developer programmer coder', 'terminal'],
+    ['🧐', '单片眼镜', 'inspect thinking detective', 'search'],
+  ]],
+  ['动物与自然', [
+    ['🐶', '小狗', 'dog puppy pet', 'dog'],
+    ['🐱', '小猫', 'cat kitten pet', 'cat'],
+    ['🐭', '老鼠', 'mouse rat', 'mouse'],
+    ['🐹', '仓鼠', 'hamster pet', 'mouse'],
+    ['🐰', '兔子', 'rabbit bunny', 'rabbit'],
+    ['🦊', '狐狸', 'fox', 'paw-print'],
+    ['🐻', '熊', 'bear', 'paw-print'],
+    ['🐼', '熊猫', 'panda', 'panda'],
+    ['🐯', '老虎', 'tiger', 'paw-print'],
+    ['🦁', '狮子', 'lion', 'paw-print'],
+    ['🐮', '奶牛', 'cow', 'paw-print'],
+    ['🐷', '猪', 'pig', 'paw-print'],
+    ['🐸', '青蛙', 'frog', 'paw-print'],
+    ['🐵', '猴子', 'monkey', 'paw-print'],
+    ['🐔', '鸡', 'chicken hen', 'bird'],
+    ['🐧', '企鹅', 'penguin', 'bird'],
+    ['🐦', '小鸟', 'bird', 'bird'],
+    ['🦆', '鸭子', 'duck', 'bird'],
+    ['🦉', '猫头鹰', 'owl', 'bird'],
+    ['🐴', '马', 'horse', 'paw-print'],
+    ['🦄', '独角兽', 'unicorn', 'sparkles'],
+    ['🐝', '蜜蜂', 'bee honey', 'bug'],
+    ['🐛', '虫子', 'bug caterpillar', 'bug'],
+    ['🦋', '蝴蝶', 'butterfly', 'bug'],
+    ['🐌', '蜗牛', 'snail', 'snail'],
+    ['🐞', '瓢虫', 'ladybug', 'bug'],
+    ['🐢', '乌龟', 'turtle tortoise', 'turtle'],
+    ['🐟', '鱼', 'fish', 'fish'],
+    ['🐬', '海豚', 'dolphin', 'fish'],
+    ['🌸', '樱花', 'flower blossom cherry', 'flower'],
+    ['🌹', '玫瑰', 'rose flower love', 'rose'],
+    ['🌻', '向日葵', 'sunflower flower sun', 'flower-2'],
+    ['🌱', '嫩芽', 'sprout seedling plant', 'sprout'],
+    ['🌿', '香草', 'herb leaf plant', 'leaf'],
+    ['🍀', '四叶草', 'clover luck', 'clover'],
+    ['🌵', '仙人掌', 'cactus plant', 'shrub'],
+    ['🌲', '松树', 'pine tree evergreen', 'tree-pine'],
+    ['🌳', '大树', 'tree green', 'tree-deciduous'],
+    ['🍁', '枫叶', 'maple leaf autumn', 'leaf'],
+    ['🔥', '火', 'fire flame hot', 'flame'],
+    ['🌙', '月亮', 'moon night', 'moon'],
+    ['🌈', '彩虹', 'rainbow', 'rainbow'],
+    ['⭐', '星星', 'star', 'star'],
+    ['✨', '闪光', 'sparkles shine magic', 'sparkles'],
+  ]],
+  ['食物与饮品', [
+    ['🍎', '苹果', 'apple fruit', 'apple'],
+    ['🍌', '香蕉', 'banana fruit', 'banana'],
+    ['🍇', '葡萄', 'grape fruit', 'grape'],
+    ['🍉', '西瓜', 'watermelon fruit', 'citrus'],
+    ['🍓', '草莓', 'strawberry fruit', 'citrus'],
+    ['🍒', '樱桃', 'cherry fruit', 'cherry'],
+    ['🍍', '菠萝', 'pineapple fruit', 'citrus'],
+    ['🥑', '牛油果', 'avocado fruit', 'avocado'],
+    ['🥕', '胡萝卜', 'carrot vegetable', 'carrot'],
+    ['🌽', '玉米', 'corn vegetable', 'wheat'],
+    ['🍞', '面包', 'bread toast', 'wheat'],
+    ['🥐', '可颂', 'croissant bread', 'croissant'],
+    ['🍔', '汉堡', 'hamburger burger', 'hamburger'],
+    ['🍕', '披萨', 'pizza', 'pizza'],
+    ['🍣', '寿司', 'sushi', 'fish'],
+    ['🍜', '面条', 'noodles ramen soup', 'soup'],
+    ['🥗', '沙拉', 'salad vegetable', 'salad'],
+    ['🍰', '蛋糕', 'cake dessert', 'cake-slice'],
+    ['🧁', '纸杯蛋糕', 'cupcake dessert', 'cupcake'],
+    ['🍪', '饼干', 'cookie dessert', 'cookie'],
+    ['🍿', '爆米花', 'popcorn movie', 'popcorn'],
+    ['🍦', '冰淇淋', 'ice cream dessert', 'ice-cream-cone'],
+    ['☕', '咖啡', 'coffee cafe drink', 'coffee'],
+    ['🍺', '啤酒', 'beer drink bar', 'beer'],
+    ['🍷', '红酒', 'wine drink', 'wine'],
+  ]],
+  ['活动与运动', [
+    ['⚽', '足球', 'soccer football ball', 'goal'],
+    ['🏀', '篮球', 'basketball ball', 'goal'],
+    ['🎾', '网球', 'tennis ball', 'goal'],
+    ['🏐', '排球', 'volleyball ball', 'goal'],
+    ['🏓', '乒乓球', 'pingpong table tennis', 'goal'],
+    ['🏸', '羽毛球', 'badminton', 'goal'],
+    ['🏊', '游泳', 'swim swimming', 'activity'],
+    ['🚴', '骑行', 'bike cycling', 'bike'],
+    ['🏃', '跑步', 'run running jog', 'footprints'],
+    ['🏆', '奖杯', 'trophy win champion', 'trophy'],
+    ['🥇', '金牌', 'gold medal first', 'medal'],
+    ['🎯', '靶心', 'target goal bullseye', 'target'],
+    ['🎨', '调色板', 'palette art paint', 'palette'],
+    ['🎵', '音乐', 'music note song', 'audio-lines'],
+    ['🎤', '麦克风', 'mic microphone sing', 'mic'],
+    ['🎉', '庆祝', 'party celebrate tada', 'party-popper'],
+  ]],
+  ['出行与地点', [
+    ['✈️', '飞机', 'plane airplane flight travel', 'plane'],
+    ['🚗', '汽车', 'car auto drive', 'car'],
+    ['🚌', '公交车', 'bus', 'bus'],
+    ['🚲', '自行车', 'bike bicycle', 'bike'],
+    ['🚂', '火车', 'train steam locomotive', 'train-front'],
+    ['🚇', '地铁', 'subway metro', 'train-front'],
+    ['🚢', '轮船', 'ship boat', 'ship'],
+    ['⛵', '帆船', 'sailboat boat', 'ship'],
+    ['⚓', '锚', 'anchor port', 'anchor'],
+    ['🚀', '火箭', 'rocket launch space', 'rocket'],
+    ['📍', '定位', 'pin location place', 'map-pin'],
+    ['🧭', '指南针', 'compass navigate', 'compass'],
+    ['🧳', '行李箱', 'luggage suitcase travel', 'luggage'],
+    ['⛺', '帐篷', 'tent camp outdoor', 'tent'],
+    ['🏠', '家', 'home house', 'house'],
+    ['🏢', '办公楼', 'office building company', 'building'],
+    ['🏨', '酒店', 'hotel', 'hotel'],
+    ['🏖️', '海滩', 'beach', 'umbrella'],
+  ]],
+  ['物品与工具', [
+    ['💻', '笔记本电脑', 'laptop computer', 'laptop'],
+    ['📱', '手机', 'phone smartphone mobile', 'smartphone'],
+    ['📷', '相机', 'camera photo', 'camera'],
+    ['📺', '电视', 'tv television', 'tv'],
+    ['👓', '眼镜', 'glasses', 'glasses'],
+    ['👕', '衬衫', 'shirt clothes', 'shirt'],
+    ['🎒', '背包', 'backpack bag school', 'backpack'],
+    ['💼', '公文包', 'briefcase work', 'briefcase'],
+    ['☂️', '雨伞', 'umbrella rain', 'umbrella'],
+    ['🔑', '钥匙', 'key lock', 'key'],
+    ['🔒', '锁', 'lock secure', 'lock'],
+    ['🔨', '锤子', 'hammer tool', 'hammer'],
+    ['🔧', '扳手', 'wrench tool fix', 'wrench'],
+    ['✂️', '剪刀', 'scissors cut', 'scissors'],
+    ['✏️', '铅笔', 'pencil write edit', 'pencil'],
+    ['📌', '图钉', 'pin pushpin', 'map-pin'],
+    ['📎', '回形针', 'paperclip attach', 'paperclip'],
+    ['📁', '文件夹', 'folder', 'folder'],
+    ['🗂️', '分类夹', 'divider organizer', 'folder-open'],
+    ['📄', '文档', 'document page file', 'file-text'],
+    ['📝', '备忘', 'memo note write', 'notebook-pen'],
+    ['📚', '书', 'book books read', 'book'],
+    ['📓', '笔记本', 'notebook journal', 'notebook'],
+    ['🔖', '书签', 'bookmark', 'bookmark'],
+    ['🔗', '链接', 'link url', 'link'],
+    ['📦', '包裹', 'package box parcel', 'package'],
+    ['💡', '灯泡', 'lightbulb idea light', 'lightbulb'],
+    ['💰', '钱袋', 'money bag coins', 'banknote'],
+    ['🎁', '礼物', 'gift present', 'gift'],
+  ]],
+  ['符号与标记', [
+    ['❤️', '红心', 'heart love red', 'heart'],
+    ['💛', '黄心', 'heart yellow', 'heart'],
+    ['💙', '蓝心', 'heart blue', 'heart'],
+    ['💚', '绿心', 'heart green', 'heart'],
+    ['✅', '完成', 'check done complete yes', 'circle-check'],
+    ['❌', '错误', 'cross wrong no error', 'circle-x'],
+    ['⚠️', '警告', 'warning caution alert', 'siren'],
+    ['🚫', '禁止', 'ban forbidden no', 'ban'],
+    ['🔔', '铃铛', 'bell notification', 'bell'],
+    ['⏰', '闹钟', 'alarm clock time', 'alarm-clock'],
+    ['⏳', '沙漏', 'hourglass time wait', 'hourglass'],
+    ['📅', '日历', 'calendar date schedule', 'calendar'],
+    ['📆', '日程表', 'calendar schedule date', 'calendar-days'],
+    ['🔍', '放大镜', 'search magnify find', 'search'],
+    ['⚙️', '齿轮', 'settings gear cog', 'settings'],
+    ['🛡️', '盾牌', 'shield protect security', 'shield'],
+    ['🏁', '终点旗', 'flag finish race', 'flag'],
+    ['📢', '喇叭', 'megaphone announce', 'megaphone'],
+  ]],
+];
+
+const EMOJI = Object.create(null);       // 字符 → { z, e, c, l }
+const EMOJI_LIST = [];                   // { ch, name, z, e, c, l, hay }，按类别顺序
+(function buildEmojiTable() {
+  for (let g = 0; g < EMOJI_GROUPS.length; g++) {
+    const cat = EMOJI_GROUPS[g][0];
+    const rows = EMOJI_GROUPS[g][1];
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      const ch = row[0];
+      if (!ch || EMOJI[ch]) continue;      // 同字符只收一次
+      const z = row[1] || '';
+      const e = row[2] || '';
+      const l = row[3] && LUCIDE[row[3]] ? row[3] : '';   // 映射表只留真实存在的 Lucide 名
+      const rec = { z, e, c: cat, l };
+      EMOJI[ch] = rec;
+      EMOJI_LIST.push({
+        ch,
+        name: 'emoji:' + ch,
+        z, e, c: cat, l,
+        hay: (ch + ' ' + z + ' ' + e + ' ' + cat + ' emoji:' + ch).toLowerCase(),
+      });
+    }
+  }
+})();
+
+const EMOJI_PREFIX = 'emoji:';
+/* lucide 档的通用回退图标（表里没有近义映射时用） */
+const EMOJI_GENERIC_LUCIDE = 'sparkles';
+
+/** 取 "emoji:<字符>" 里的字符；字符不在内置表里时返回空串（任意字符串都不算合法图标名） */
+function emojiCharOf(name) {
+  if (typeof name !== 'string' || name.slice(0, EMOJI_PREFIX.length) !== EMOJI_PREFIX) return '';
+  const ch = name.slice(EMOJI_PREFIX.length);
+  return EMOJI[ch] ? ch : '';
+}
+
+function isEmojiName(name) {
+  return !!emojiCharOf(name);
+}
+
+function isIconName(name) {
+  return typeof name === 'string' && (!!LUCIDE[name] || !!emojiCharOf(name));
+}
+
+/** 界面显示用：表情显示真实字符，Lucide 保持原名 */
+function iconLabel(name) {
+  return emojiCharOf(name) || name || '';
+}
+
+/** 搜索表情：按中文名 / 英文关键词 / 类别 / 字符本身 / emoji:名字 命中 */
+function searchEmoji(q) {
+  const t = String(q || '').trim().toLowerCase();
+  if (!t) return EMOJI_LIST.map((x) => x.name);
+  const exact = [];
+  const sub = [];
+  for (let i = 0; i < EMOJI_LIST.length; i++) {
+    const x = EMOJI_LIST[i];
+    if (x.hay.indexOf(t) === -1) continue;
+    if (x.ch === t || x.z === t) exact.push(x.name);
+    else sub.push(x.name);
+  }
+  return exact.concat(sub);
+}
+
+/* 按字素簇截断（角标最多 3 个字素），避免把 emoji 截成半个代理对或拆开组合序列 */
+let graphemeSeg = null;
+try {
+  if (typeof Intl !== 'undefined' && Intl && typeof Intl.Segmenter === 'function') {
+    graphemeSeg = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+  }
+} catch (e) { graphemeSeg = null; }
+
+function truncGraphemes(v, n) {
+  const s = String(v == null ? '' : v);
+  if (!s || n <= 0) return '';
+  if (graphemeSeg) {
+    let out = '';
+    let count = 0;
+    for (const seg of graphemeSeg.segment(s)) {
+      if (count >= n) break;
+      out += seg.segment;
+      count++;
+    }
+    return out;
+  }
+  return Array.from(s).slice(0, n).join('');   // 老环境回退：至少不拆代理对
+}
+
 const MARK = Object.create(null);
+
+/* 受控 SVG 文本片段：字符只来自内置表情表，24 格内居中。
+   fill/stroke 显式覆盖宿主 svg 上的 fill="none" 与描边，避免继承成空心不可见。 */
+function emojiTextMark(ch) {
+  return '<text x="12" y="17" text-anchor="middle" font-size="15" fill="currentColor" stroke="none">' +
+    ch + '</text>';
+}
 
 function markOf(name) {
   if (!name) return null;
   let m = MARK[name];
   if (m !== undefined) return m || null;
+  const ech = emojiCharOf(name);
+  if (ech) {
+    MARK[name] = emojiTextMark(ech);
+    return MARK[name];
+  }
   const nodes = LUCIDE[name];
   if (!nodes) { MARK[name] = ''; return null; }
   let s = '';
@@ -93,6 +415,16 @@ function markOf(name) {
 }
 
 function svgEl(name, size) {
+  /* 表情在面板/按钮里用真实字符渲染，不走 SVG path */
+  const ech = emojiCharOf(name);
+  if (ech) {
+    const span = document.createElement('span');
+    span.className = 'fi-svg fi-emoji';
+    span.textContent = ech;
+    span.style.fontSize = size + 'px';
+    span.style.lineHeight = '1';
+    return span;
+  }
   const mark = markOf(name) || markOf('folder') || '';
   const span = document.createElement('span');
   span.className = 'fi-svg';
@@ -430,7 +762,7 @@ function normScope(v) {
 
 function normRule(r) {
   if (!isObj(r)) return null;
-  if (typeof r.p !== 'string' || typeof r.icon !== 'string' || !LUCIDE[r.icon]) return null;
+  if (typeof r.p !== 'string' || typeof r.icon !== 'string' || !isIconName(r.icon)) return null;
   const type = (r.type === 'startsWith' || r.type === 'regex' || r.type === 'contains') ? r.type : 'contains';
   return {
     id: (typeof r.id === 'string' && r.id) ? r.id : ('r' + Date.now()),
@@ -462,7 +794,7 @@ function parseRecent(list) {
   if (!Array.isArray(list)) return out;
   for (let i = 0; i < list.length && out.length < RECENT_MAX; i++) {
     const n = list[i];
-    if (typeof n !== 'string' || !LUCIDE[n] || out.indexOf(n) !== -1) continue;
+    if (typeof n !== 'string' || !isIconName(n) || out.indexOf(n) !== -1) continue;
     out.push(n);
   }
   return out;
@@ -474,7 +806,7 @@ function mergeRecent(a, b) {
     if (!Array.isArray(list)) return;
     for (let i = 0; i < list.length && out.length < RECENT_MAX; i++) {
       const n = list[i];
-      if (typeof n !== 'string' || !LUCIDE[n] || out.indexOf(n) !== -1) continue;
+      if (typeof n !== 'string' || !isIconName(n) || out.indexOf(n) !== -1) continue;
       out.push(n);
     }
   };
@@ -484,7 +816,7 @@ function mergeRecent(a, b) {
 }
 
 function rememberRecent(name) {
-  if (typeof name !== 'string' || !LUCIDE[name]) return;
+  if (typeof name !== 'string' || !isIconName(name)) return;
   recent = [name].concat(recent.filter((x) => x !== name)).slice(0, RECENT_MAX);
 }
 
@@ -618,19 +950,40 @@ async function loadCfg() {
   }
   if (bindWorkspaceAliases()) dirty = true;
 
-  /* 路径口径统一：反斜杠 / 重复分隔符 / 首尾斜杠；跨库一起清 */
+  /* 路径口径统一：反斜杠 / 重复分隔符 / 首尾斜杠；跨库一起清。
+     图标名同步清洗：只认 Lucide 或内置表里的 emoji:<字符>，脏数据不落盘 */
   const wkeys = Object.keys(byVault);
   for (let w = 0; w < wkeys.length; w++) {
     const box = byVault[wkeys[w]];
     const clean = {};
-    const keys = Object.keys(box.folders);
+    const keys = Object.keys(box.folders || {});
     for (let i = 0; i < keys.length; i++) {
       const k = normPath(keys[i]);
+      const r = box.folders[keys[i]];
       if (!k || clean[k]) { dirty = true; continue; }
+      if (!isObj(r) || !isIconName(r.icon)) { dirty = true; continue; }
       if (k !== keys[i]) dirty = true;
-      clean[k] = box.folders[keys[i]];
+      const rec = { icon: r.icon };
+      if (typeof r.color === 'string' && r.color) rec.color = r.color;
+      if (typeof r.badge === 'string' && r.badge) {
+        const tb = truncGraphemes(r.badge, 3);
+        if (tb !== r.badge || !tb) dirty = true;
+        if (tb) rec.badge = tb;
+      }
+      clean[k] = rec;
     }
     box.folders = clean;
+
+    const rawRules = Array.isArray(box.rules) ? box.rules : [];
+    const rules = [];
+    for (let i = 0; i < rawRules.length; i++) {
+      const r = rawRules[i];
+      /* icon 为空串是「还没挑图标」的占位规则，保留；其余必须是合法图标名 */
+      if (!isObj(r) || (r.icon !== '' && !isIconName(r.icon))) { dirty = true; continue; }
+      rules.push(r);
+    }
+    if (!Array.isArray(box.rules)) dirty = true;
+    box.rules = rules;
   }
   reindex();
   regexCache.clear();
@@ -735,15 +1088,31 @@ function onVaultFileTouched(p) {
 }
 
 
+/** 表情图标的显示方式：svg（<text> 片段，默认）/ badge（中性图标 + 角标）/ lucide（近义线条图标） */
+/* 设置页面向用户展示中文文案，这里同时接受中文写法；认不出的值一律安全回退 svg */
+const EMOJI_DISPLAY_ALIASES = {
+  svg: ['svg', '直接显示', '直接显示表情', '显示为表情', '显示表情', '原样显示'],
+  badge: ['badge', '角标', '徽标', '显示为角标', '显示为徽标', '显示成角标', '显示角标', '角标显示', '徽标显示'],
+  lucide: ['lucide', '线条', '图标', '线条图标', '换成线条图标', '换为线条图标', '线条图标显示', '线框图标'],
+};
+function normEmojiDisplay(v) {
+  const s = typeof v === 'string' ? v.trim().toLowerCase() : '';
+  for (const mode of ['badge', 'lucide', 'svg']) {
+    if (EMOJI_DISPLAY_ALIASES[mode].indexOf(s) >= 0) return mode;
+  }
+  return 'svg';
+}
+
 async function loadSettings() {
   let s = {};
   try { s = (await C.settings.get()) || {}; } catch (e) { s = {}; }
   ui = {
     enabled: s.enabled !== false,
     defaultIcon: typeof s.defaultIcon === 'string' ? s.defaultIcon.trim() : '',
-    badge: typeof s.badge === 'string' ? s.badge.trim() : '',
+    badge: typeof s.badge === 'string' ? truncGraphemes(s.badge.trim(), 3) : '',
     showTooltip: s.showTooltip !== false,
     rulesEnabled: s.rulesEnabled !== false,
+    emojiDisplay: normEmojiDisplay(s.emojiDisplay),
   };
 }
 
@@ -930,13 +1299,31 @@ function decorateRow(entry) {
   const icon = (rec && rec.icon) || ruleIconOf(name, dir ? 'folder' : 'file') || (dir ? ui.defaultIcon : '');
   if (!icon) return null;
 
-  const mark = markOf(icon);
+  const ech = emojiCharOf(icon);
+  let ownBadge = '';
+  let mark = '';
+  if (ech) {
+    if (ui.emojiDisplay === 'badge') {
+      /* 中性线条图标 + 角标位放表情：宿主不认 <text> 也能显示 */
+      mark = markOf(dir ? 'folder' : 'file') || '';
+      ownBadge = ech;
+    } else if (ui.emojiDisplay === 'lucide') {
+      /* 换成近义线条图标；表里没有映射就用通用图标 */
+      const em = EMOJI[ech];
+      const alt = (em && em.l) || EMOJI_GENERIC_LUCIDE;
+      mark = markOf(alt) || markOf(dir ? 'folder' : 'file') || '';
+    } else {
+      mark = markOf(icon) || '';
+    }
+  } else {
+    mark = markOf(icon) || '';
+  }
   if (!mark) return null;
 
   const out = { icon: mark };
   /* 颜色只认当前这一项自身的记录，不继承任何全局值：留空即跟随主题 */
   const color = rec && rec.color;
-  const badge = (rec && rec.badge) || ui.badge;
+  const badge = ownBadge || (rec && rec.badge) || ui.badge;
   if (color) out.color = color;
   if (badge) out.badge = badge;
   if (ui.showTooltip) out.tooltip = entry.name || name;
@@ -1092,6 +1479,12 @@ function injectStyle() {
 /* 最近使用：选择面板顶部一行，横向排开，不参与网格分批计数 */
 .fi-recent{display:flex;align-items:center;gap:4px;padding:4px 12px 6px;overflow-x:auto;white-space:nowrap}
 .fi-recent .fi-label{flex:none;margin-right:4px}
+/* 图标 / 表情分区切换 + 表情真实字符 */
+.fi-filter{display:flex;align-items:center;gap:6px;padding:0 12px 6px;flex-wrap:wrap}
+.fi-fbtn{padding:3px 10px;border-radius:6px;border:1px solid var(--background-modifier-border,#333);background:none;color:inherit;font:inherit;font-size:12px;cursor:pointer;opacity:.7}
+.fi-fbtn:hover{opacity:1;background:var(--ui-hover,rgba(128,128,128,.15))}
+.fi-fbtn.on{opacity:1;border-color:var(--primary-color,#60a5fa);background:var(--ui-hover,rgba(128,128,128,.15))}
+.fi-emoji{display:inline-flex;align-items:center;justify-content:center;line-height:1;font-style:normal;font-family:"Segoe UI Emoji","Apple Color Emoji","Noto Color Emoji",sans-serif}
 .fi-rcell{flex:none;display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;padding:0;border-radius:6px;border:1px solid transparent;background:none;color:inherit;cursor:pointer}
 .fi-rcell:hover{border-color:var(--background-modifier-border,#333);background:var(--ui-hover,rgba(128,128,128,.15))}
 .fi-rcell.on{border-color:var(--primary-color,#60a5fa);background:var(--ui-hover,rgba(128,128,128,.15))}
@@ -1252,7 +1645,7 @@ function mountIconPane(host, opts) {
   const top = h('div', 'fi-pane-top');
   const input = h('input', 'fi-search');
   input.type = 'search';
-  input.placeholder = '搜索图标：calendar / 日历 / 会议';
+  input.placeholder = '搜索图标：calendar / 日历 / 会议 / 😀';
   input.value = queryTxt;
   const count = h('span', 'fi-count');
   top.appendChild(input);
@@ -1288,6 +1681,8 @@ function mountIconPane(host, opts) {
   const recentHost = h('div', 'fi-recent');
   host.appendChild(recentHost);
 
+  let selected = pick ? (pick.icon || '') : ((getRec(target.path) || {}).icon || '');
+
   /* 无目标 → 已配置总览 */
   if (!pick && !target.path) {
     const body0 = h('div', 'fi-body');
@@ -1316,12 +1711,34 @@ function mountIconPane(host, opts) {
     return;
   }
 
+  /* 分区：默认是 Lucide 图标（保持原有分批）；「表情」无搜索词时也能翻到全部表情 */
+  let emojiMode = isEmojiName(selected);
+  const modeBar = h('div', 'fi-filter');
+  const mkModeBtn = (emoji, label) => {
+    const b = h('button', 'fi-fbtn' + ((!!emoji === emojiMode) ? ' on' : ''), label);
+    b.dataset.mode = emoji ? 'emoji' : 'lucide';
+    b.addEventListener('click', () => {
+      if (emojiMode === emoji) return;
+      emojiMode = emoji;
+      syncModeBtns();
+      renderGrid();
+    });
+    return b;
+  };
+  const btnLucide = mkModeBtn(false, '图标');
+  const btnEmoji = mkModeBtn(true, '表情');
+  modeBar.appendChild(btnLucide);
+  modeBar.appendChild(btnEmoji);
+  host.appendChild(modeBar);
+  function syncModeBtns() {
+    btnLucide.classList.toggle('on', !emojiMode);
+    btnEmoji.classList.toggle('on', emojiMode);
+  }
+
   const body = h('div', 'fi-body');
   host.appendChild(body);
   const foot = h('div', 'fi-foot');
   host.appendChild(foot);
-
-  let selected = pick ? (pick.icon || '') : ((getRec(target.path) || {}).icon || '');
 
   function syncSelected() {
     if (!gridEl) return;
@@ -1339,7 +1756,7 @@ function mountIconPane(host, opts) {
       recentHost.style.display = 'none';
       return;
     }
-    const list = recent.filter((n) => LUCIDE[n]).slice(0, RECENT_MAX);
+    const list = recent.filter(isIconName).slice(0, RECENT_MAX);
     if (!list.length) { recentHost.style.display = 'none'; return; }
     recentHost.style.display = '';
     recentHost.appendChild(h('span', 'fi-label', '最近使用'));
@@ -1347,7 +1764,7 @@ function mountIconPane(host, opts) {
       const name = list[i];
       const b = h('button', 'fi-rcell' + (name === selected ? ' on' : ''));
       b.dataset.name = name;
-      b.title = name;
+      b.title = iconLabel(name);
       b.appendChild(svgEl(name, 18));
       b.addEventListener('click', () => applyIcon(name));
       recentHost.appendChild(b);
@@ -1359,13 +1776,23 @@ function mountIconPane(host, opts) {
     if (gridTeardown) { gridTeardown(); gridTeardown = null; }
     body.replaceChildren();
     renderRecent();
-    let list = searchIcons(queryTxt);
+    const q = String(queryTxt || '').trim();
+    let list;
+    if (!q) {
+      /* 无搜索词：默认只列 Lucide 图标；表情分区才列表情，保证原有首批数量不变 */
+      list = emojiMode ? searchEmoji('') : NAMES;
+    } else if (emojiMode) {
+      list = searchEmoji(q);
+    } else {
+      /* 有搜索词：图标与表情一起搜，中文名 / 英文关键词 / emoji 字符都能命中 */
+      list = searchIcons(q).concat(searchEmoji(q));
+    }
     /* 无搜索词时把当前图标置顶，保证一打开就能看到现状 */
-    if (!queryTxt && selected) {
+    if (!q && selected) {
       const i = list.indexOf(selected);
       if (i > 0) { list = list.slice(); list.splice(i, 1); list.unshift(selected); }
     }
-    count.textContent = list.length + ' 个图标';
+    count.textContent = list.length + (emojiMode ? ' 个表情' : ' 个图标');
     if (!list.length) {
       gridEl = null;
       body.appendChild(h('div', 'fi-empty', '没有匹配的图标。可换英文名试试，例如 calendar。'));
@@ -1382,11 +1809,21 @@ function mountIconPane(host, opts) {
       const frag = document.createDocumentFragment();
       for (let i = shown; i < end; i++) {
         const name = list[i];
-        const b = h('button', 'fi-cell' + (name === selected ? ' on' : ''));
+        const ech = emojiCharOf(name);
+        const b = h('button', 'fi-cell' + (ech ? ' fi-ecell' : '') + (name === selected ? ' on' : ''));
         b.dataset.name = name;
-        b.title = name;
-        b.appendChild(svgEl(name, opts.compact ? 22 : 26));
-        b.appendChild(h('span', 'fi-name', name));
+        if (ech) {
+          const em = EMOJI[ech];
+          b.title = (em ? em.z + ' · ' + em.c : ech);
+          const glyph = h('span', 'fi-emoji', ech);
+          glyph.style.fontSize = (opts.compact ? 24 : 28) + 'px';
+          b.appendChild(glyph);
+          b.appendChild(h('span', 'fi-name', em ? em.z : ech));
+        } else {
+          b.title = name;
+          b.appendChild(svgEl(name, opts.compact ? 22 : 26));
+          b.appendChild(h('span', 'fi-name', name));
+        }
         b.addEventListener('click', () => applyIcon(name));
         frag.appendChild(b);
       }
@@ -1469,7 +1906,7 @@ function mountIconPane(host, opts) {
     renderRecent();
     renderSrc();
     renderFoot();
-    C.ui.notice('已设置：' + (target.name || baseOf(target.path)) + ' → ' + name);
+    C.ui.notice('已设置：' + (target.name || baseOf(target.path)) + ' → ' + iconLabel(name));
   }
 
   function renderFoot() {
@@ -1510,7 +1947,8 @@ function mountIconPane(host, opts) {
     const bdg = h('input', 'fi-in');
     bdg.style.width = '46px';
     bdg.placeholder = ui.badge ? '继承 ' + ui.badge : '无';
-    bdg.maxLength = 3;
+    /* 不锁死 3 个 UTF-16 单元，否则组合表情/ZWJ 序列会被输入框先截坏；提交时按字素簇截 */
+    bdg.maxLength = 16;
     bdg.value = (rec && rec.badge) || '';
     foot.appendChild(bdg);
 
@@ -1525,7 +1963,7 @@ function mountIconPane(host, opts) {
       }
       col.classList.remove('bad');
       if (c) cur.color = c; else delete cur.color;
-      if (b) cur.badge = b.slice(0, 3); else delete cur.badge;
+      if (b) cur.badge = truncGraphemes(b, 3); else delete cur.badge;
       await saveCfg();
       refreshTree();
       if (verbose) C.ui.notice('样式已保存');
@@ -1668,10 +2106,10 @@ function paintRules(host) {
     }, 250));
     row.appendChild(pat);
 
-    /* 图标名不再是裸输入框：按钮显示当前名，点开挑选 */
+    /* 图标名不再是裸输入框：按钮显示当前名（表情显示真实字符），点开挑选 */
     const nameBtn = h('button', 'fi-namebtn' + (r.icon ? '' : ' empty'));
     nameBtn.title = '点此挑选图标';
-    nameBtn.appendChild(h('span', null, r.icon || '选择图标'));
+    nameBtn.appendChild(h('span', null, iconLabel(r.icon) || '选择图标'));
     nameBtn.appendChild(h('span', 'cv', '⌄'));
     row.appendChild(nameBtn);
 
@@ -1687,7 +2125,7 @@ function paintRules(host) {
         await saveCfg();
         refreshTree();
         paintRules(host);
-        C.ui.notice('规则已改为：' + name + (r.p ? '（命中「' + r.p + '」的' + scopeWord() + '）' : '（填上关键词后生效）'));
+        C.ui.notice('规则已改为：' + iconLabel(name) + (r.p ? '（命中「' + r.p + '」的' + scopeWord() + '）' : '（填上关键词后生效）'));
       });
     };
     iconBtn.addEventListener('click', () => openPicker(iconBtn));
@@ -1717,10 +2155,13 @@ function cleanPart(src, acc) {
   Object.keys(src || {}).forEach((k) => {
     const p = normPath(k);
     const r = src[k];
-    if (!p || !r || typeof r !== 'object' || typeof r.icon !== 'string' || !LUCIDE[r.icon]) { acc.skip++; return; }
+    if (!p || !r || typeof r !== 'object' || typeof r.icon !== 'string' || !isIconName(r.icon)) { acc.skip++; return; }
     const out = { icon: r.icon };
     if (typeof r.color === 'string' && r.color) out.color = r.color;
-    if (typeof r.badge === 'string' && r.badge) out.badge = r.badge.slice(0, 3);
+    if (typeof r.badge === 'string' && r.badge) {
+      const tb = truncGraphemes(r.badge, 3);
+      if (tb) out.badge = tb;
+    }
     folders[p] = out;
     acc.n++;
   });
@@ -2318,6 +2759,7 @@ module.exports = {
       { key: 'enabled', label: '在文件树显示自定义图标', type: 'boolean' },
       { key: 'defaultIcon', label: '文件夹默认图标（Lucide 名称；留空则不装饰未单独设置的文件夹）', type: 'text', placeholder: 'folder' },
       { key: 'badge', label: '统一角标（最多 3 字符，留空不显示）', type: 'text' },
+      { key: 'emojiDisplay', label: '表情图标的显示方式（直接显示 / 显示为角标 / 换成线条图标，默认直接显示）', type: 'text', placeholder: '直接显示' },
       { key: 'showTooltip', label: '悬停时显示文件夹名', type: 'boolean' },
       { key: 'rulesEnabled', label: '按名称自动配图标（名称规则）', type: 'boolean' },
     ]);

@@ -143,6 +143,23 @@ const check = (n, c, e) => results.push({ n, ok: !!c, e: e || '' });
   await wait(70);
   check('G 关闭后滚动不再操作已销毁的网格', !document.querySelector('.fi-pop .fi-cell'));
 
+  /* H) 表情分区：无搜索词也能翻到；同样分批渲染、滚动续批，表情用真实字符不走 svg */
+  caps.menus.find((m) => m.label.indexOf('设置文件夹图标') === 0)
+    .run({ workspaceId: 'w', path: 'notes/y', name: 'y' });
+  await wait(40);
+  const emojiBtn = document.querySelector('.fi-pop .fi-fbtn[data-mode="emoji"]');
+  check('H 选择面板有表情分区按钮', !!emojiBtn);
+  if (emojiBtn) emojiBtn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
+  await wait(40);
+  check('H 表情分区首批 120 个且全是真实字符',
+    n() === 120 &&
+    document.querySelectorAll('.fi-pop .fi-cell .fi-emoji').length === 120 &&
+    document.querySelectorAll('.fi-pop .fi-cell .fi-svg svg').length === 0 &&
+    Array.from(document.querySelectorAll('.fi-pop .fi-cell')).every((b) => b.dataset.name.indexOf('emoji:') === 0),
+    String(n()));
+  await scroll();
+  check('H 表情分区滚动续批', n() > 120 && n() <= 200, String(n()));
+
   console.log('');
   let fail = 0;
   for (const r of results) {

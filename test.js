@@ -26,6 +26,9 @@ const curCfg = () => {
 const captured = { deco: [], menus: [], commands: [], views: [], schema: [], status: [] };
 let renameHandler = null;
 let refreshCount = 0;
+/* 设置项可改：模拟用户在设置页切换「表情显示方式」后宿主触发 onChange */
+let settingsVal = { defaultIcon: 'folder', enabled: true, color: '#ff0000' };
+let settingsOnChange = null;
 
 const ctx = {
   lifecycle: { onUnload() {} },
@@ -35,8 +38,8 @@ const ctx = {
   },
   settings: {
     /* 模拟旧版残留：全局 color 项已删除，历史配置里可能还留着，必须被忽略 */
-    async get() { return { defaultIcon: 'folder', enabled: true, color: '#ff0000' }; },
-    onChange() {},
+    async get() { return settingsVal; },
+    onChange(f) { settingsOnChange = f; },
     defineSchema(f) { captured.schema = f; },
   },
   ui: {
@@ -180,8 +183,20 @@ async function addRule(type, p, icon, scope) {
     captured.menus.some((m) => m.when === 'any'));
   check('注册了 3 个命令', captured.commands.length === 3);
   check('注册了视图', captured.views.length === 1 && captured.views[0].id === 'folder-icons:view');
-  check('settings schema 5 项', captured.schema.length === 5, JSON.stringify(captured.schema.map((x) => x.key)));
+  check('settings schema 6 项（新增表情显示方式）',
+    captured.schema.length === 6 &&
+    captured.schema.some((x) => x.key === 'emojiDisplay' && typeof x.label === 'string' && /[一-龥]/.test(x.label)),
+    JSON.stringify(captured.schema.map((x) => x.key)));
   check('全局颜色项已移除（颜色按文件夹独立）', !captured.schema.some((x) => x.key === 'color'));
+  /* 设置页文案用用户语言：表情显示方式标签不得出现开发者术语，且须说明三档中文写法与默认值 */
+  const emojiSchemaItem = captured.schema.find((x) => x.key === 'emojiDisplay');
+  const emojiLabel = (emojiSchemaItem && emojiSchemaItem.label) || '';
+  check('表情显示方式标签无开发者术语（svg/badge/lucide/DOM/路径/JSON）',
+    !!emojiSchemaItem && !/svg|badge|lucide|\bdom\b|路径|json/i.test(emojiLabel) &&
+    !/ctx\.|宿主|main\.js/.test(emojiLabel), emojiLabel);
+  check('表情显示方式标签写明三档中文写法与默认值',
+    emojiLabel.indexOf('直接显示') >= 0 && emojiLabel.indexOf('显示为角标') >= 0 &&
+    emojiLabel.indexOf('换成线条图标') >= 0 && /默认直接显示/.test(emojiLabel), emojiLabel);
 
   /* v2 扁平配置无损升级到 v4 分库结构 */
   check('落盘升级为 v4 分库结构',
@@ -303,6 +318,154 @@ async function addRule(type, p, icon, scope) {
   await new Promise((r) => setTimeout(r, 600));
   check('单文件移动不误改文件夹图标', !!curCfg().folders['notes/其他'],
     JSON.stringify(Object.keys(curCfg().folders)));
+
+  /* ===== 表情图标（一等图标源） ===== */
+  const setEmojiDisplay = async (mode) => {
+    settingsVal = Object.assign({}, settingsVal, { emojiDisplay: mode });
+    if (settingsOnChange) await settingsOnChange();
+    await wait(40);
+  };
+
+  /* 参考图标：先拿 Lucide 的基准渲染片段 */
+  await setEmojiDisplay('svg');
+  await setIcon('folder', 'emoji/ref-folder', 'folder');
+  await setIcon('file', 'emoji/ref-file', 'file');
+  await setIcon('folder', 'emoji/ref-drama', 'drama');
+  await setIcon('folder', 'emoji/ref-sparkles', 'sparkles');
+  await setIcon('folder', 'emoji/ref-rocket', 'rocket');
+  const markFolderRef = deco({ kind: 'directory', path: 'emoji/ref-folder', name: 'ref-folder' }).icon;
+  const markFileRef = deco({ kind: 'file', path: 'emoji/ref-file', name: 'ref-file' }).icon;
+  const markDramaRef = deco({ kind: 'directory', path: 'emoji/ref-drama', name: 'ref-drama' }).icon;
+  const markSparklesRef = deco({ kind: 'directory', path: 'emoji/ref-sparkles', name: 'ref-sparkles' }).icon;
+  const markRocketRef = deco({ kind: 'directory', path: 'emoji/ref-rocket', name: 'ref-rocket' }).icon;
+  check('Lucide 参考图标可用（folder / file / drama / sparkles / rocket）',
+    !!markFolderRef && !!markFileRef && !!markDramaRef && !!markSparklesRef && !!markRocketRef);
+
+  /* 1) svg 档（默认）：<text> 片段，文件夹和文件都能用；颜色按项独立 */
+  await setIcon('folder', 'emoji/svg', 'emoji:😀', '#60a5fa');
+  await setIcon('file', 'emoji/svg/a.md', 'emoji:🚀');
+  const dSvg = deco({ kind: 'directory', path: 'emoji/svg', name: 'svg' });
+  const dSvgFile = deco({ kind: 'file', path: 'emoji/svg/a.md', name: 'a.md' });
+  check('svg 档：文件夹 emoji 返回受控 <text> 片段',
+    !!dSvg && dSvg.icon.indexOf('<text ') === 0 && dSvg.icon.indexOf('😀') >= 0 &&
+    dSvg.icon.indexOf('text-anchor="middle"') >= 0 && !('badge' in dSvg),
+    dSvg ? dSvg.icon : 'null');
+  check('svg 档：文件也能用 emoji，且颜色互不串用',
+    !!dSvgFile && dSvgFile.icon.indexOf('<text ') === 0 && dSvgFile.icon.indexOf('🚀') >= 0 &&
+    !('color' in dSvgFile) && !!dSvg && dSvg.color === '#60a5fa',
+    JSON.stringify([dSvgFile && dSvgFile.icon, dSvgFile && dSvgFile.color, dSvg && dSvg.color]));
+
+  /* 2) badge 档：中性 Lucide 图标 + 角标放 emoji 字符 */
+  await setEmojiDisplay('badge');
+  const dBadgeFolder = deco({ kind: 'directory', path: 'emoji/svg', name: 'svg' });
+  const dBadgeFile = deco({ kind: 'file', path: 'emoji/svg/a.md', name: 'a.md' });
+  check('badge 档：文件夹用 folder 线条图标，角标放 emoji',
+    !!dBadgeFolder && dBadgeFolder.icon === markFolderRef && dBadgeFolder.badge === '😀',
+    dBadgeFolder ? JSON.stringify({ badge: dBadgeFolder.badge, color: dBadgeFolder.color }) : 'null');
+  check('badge 档：文件用 file 线条图标，角标放 emoji',
+    !!dBadgeFile && dBadgeFile.icon === markFileRef && dBadgeFile.badge === '🚀',
+    dBadgeFile ? JSON.stringify({ badge: dBadgeFile.badge }) : 'null');
+  check('badge 档：emoji 记录不改颜色语义',
+    !!dBadgeFolder && dBadgeFolder.color === '#60a5fa' && !('color' in dBadgeFile),
+    JSON.stringify([dBadgeFolder && dBadgeFolder.color, dBadgeFile && dBadgeFile.color]));
+
+  /* 3) lucide 档：近义线条图标；表里没映射的回退通用图标 */
+  await setEmojiDisplay('lucide');
+  await setIcon('folder', 'emoji/melt', 'emoji:🫠');
+  const dLucFolder = deco({ kind: 'directory', path: 'emoji/svg', name: 'svg' });
+  const dLucFile = deco({ kind: 'file', path: 'emoji/svg/a.md', name: 'a.md' });
+  const dLucMelt = deco({ kind: 'directory', path: 'emoji/melt', name: 'melt' });
+  check('lucide 档：文件夹 emoji 换成近义线条图标且不占角标',
+    !!dLucFolder && dLucFolder.icon === markDramaRef && !('badge' in dLucFolder) && dLucFolder.color === '#60a5fa',
+    dLucFolder ? JSON.stringify({ badge: dLucFolder.badge, color: dLucFolder.color }) : 'null');
+  check('lucide 档：文件 emoji 同样换成线条图标且不占角标',
+    !!dLucFile && dLucFile.icon === markRocketRef && !('badge' in dLucFile) && !('color' in dLucFile),
+    dLucFile ? JSON.stringify({ badge: dLucFile.badge }) : 'null');
+  check('lucide 档：无映射表情回退到通用图标',
+    !!dLucMelt && dLucMelt.icon === markSparklesRef && !('badge' in dLucMelt),
+    dLucMelt ? dLucMelt.icon.slice(0, 40) : 'null');
+
+  /* 3b) 设置页中文写法（与 schema 标签一致）：经 normEmojiDisplay 归一后装饰形态与对应档位一致 */
+  await setEmojiDisplay('直接显示');
+  const dZhSvgFolder = deco({ kind: 'directory', path: 'emoji/svg', name: 'svg' });
+  const dZhSvgFile = deco({ kind: 'file', path: 'emoji/svg/a.md', name: 'a.md' });
+  check('中文「直接显示」→ svg 档：<text> 表情片段且不占角标',
+    !!dZhSvgFolder && dZhSvgFolder.icon.indexOf('<text ') === 0 && dZhSvgFolder.icon.indexOf('😀') >= 0 &&
+    !('badge' in dZhSvgFolder) && dZhSvgFolder.color === '#60a5fa' &&
+    !!dZhSvgFile && dZhSvgFile.icon.indexOf('<text ') === 0 && dZhSvgFile.icon.indexOf('🚀') >= 0 &&
+    !('badge' in dZhSvgFile) && !('color' in dZhSvgFile),
+    JSON.stringify([dZhSvgFolder && dZhSvgFolder.icon, dZhSvgFile && dZhSvgFile.icon]));
+
+  await setEmojiDisplay('显示为角标');
+  const dZhBadgeFolder = deco({ kind: 'directory', path: 'emoji/svg', name: 'svg' });
+  const dZhBadgeFile = deco({ kind: 'file', path: 'emoji/svg/a.md', name: 'a.md' });
+  check('中文「显示为角标」→ badge 档：folder/file 线条图标 + 角标放表情',
+    !!dZhBadgeFolder && dZhBadgeFolder.icon === markFolderRef && dZhBadgeFolder.badge === '😀' &&
+    dZhBadgeFolder.color === '#60a5fa' &&
+    !!dZhBadgeFile && dZhBadgeFile.icon === markFileRef && dZhBadgeFile.badge === '🚀' &&
+    !('color' in dZhBadgeFile),
+    JSON.stringify([dZhBadgeFolder && dZhBadgeFolder.badge, dZhBadgeFile && dZhBadgeFile.badge]));
+
+  await setEmojiDisplay('换成线条图标');
+  const dZhLucFolder = deco({ kind: 'directory', path: 'emoji/svg', name: 'svg' });
+  const dZhLucFile = deco({ kind: 'file', path: 'emoji/svg/a.md', name: 'a.md' });
+  const dZhLucMelt = deco({ kind: 'directory', path: 'emoji/melt', name: 'melt' });
+  check('中文「换成线条图标」→ lucide 档：近义线条图标、无映射回退通用、不占角标',
+    !!dZhLucFolder && dZhLucFolder.icon === markDramaRef && !('badge' in dZhLucFolder) &&
+    dZhLucFolder.color === '#60a5fa' &&
+    !!dZhLucFile && dZhLucFile.icon === markRocketRef && !('badge' in dZhLucFile) &&
+    !('color' in dZhLucFile) &&
+    !!dZhLucMelt && dZhLucMelt.icon === markSparklesRef && !('badge' in dZhLucMelt),
+    JSON.stringify([dZhLucFolder && dZhLucFolder.icon === markDramaRef,
+      dZhLucFile && dZhLucFile.icon === markRocketRef,
+      dZhLucMelt && dZhLucMelt.icon === markSparklesRef]));
+
+  /* 其余常见中文别名：角标 / 徽标 → badge；线条图标 / 线条 / 图标 → lucide；未知值回退 svg */
+  const zhAliasShapes = [];
+  let zhAliasOk = true;
+  for (const mode of ['角标', '徽标', '显示为徽标']) {
+    await setEmojiDisplay(mode);
+    const d = deco({ kind: 'directory', path: 'emoji/svg', name: 'svg' });
+    const ok = !!d && d.icon === markFolderRef && d.badge === '😀' && d.color === '#60a5fa';
+    if (!ok) zhAliasOk = false;
+    zhAliasShapes.push(mode + ':' + ok);
+  }
+  check('中文别名「角标 / 徽标 / 显示为徽标」均归一到 badge 档', zhAliasOk, zhAliasShapes.join(' / '));
+
+  const zhLucideShapes = [];
+  let zhLucideOk = true;
+  for (const mode of ['线条图标', '线条', '图标', '换为线条图标']) {
+    await setEmojiDisplay(mode);
+    const d = deco({ kind: 'directory', path: 'emoji/svg', name: 'svg' });
+    const ok = !!d && d.icon === markDramaRef && !('badge' in d) && d.color === '#60a5fa';
+    if (!ok) zhLucideOk = false;
+    zhLucideShapes.push(mode + ':' + ok);
+  }
+  check('中文别名「线条图标 / 线条 / 图标 / 换为线条图标」均归一到 lucide 档', zhLucideOk, zhLucideShapes.join(' / '));
+
+  await setEmojiDisplay('完全认不出的写法');
+  const dUnknown = deco({ kind: 'directory', path: 'emoji/svg', name: 'svg' });
+  check('未知表情显示方式安全回退 svg 档',
+    !!dUnknown && dUnknown.icon.indexOf('<text ') === 0 && dUnknown.icon.indexOf('😀') >= 0 &&
+    !('badge' in dUnknown) && dUnknown.color === '#60a5fa',
+    dUnknown ? dUnknown.icon.slice(0, 40) : 'null');
+
+  /* 4) 规则可用 emoji（文件夹与文件都命中）；最近使用去重置顶 */
+  await setEmojiDisplay('svg');
+  await addRule('contains', '表情', 'emoji:😀', 'any');
+  const dRuleDir = deco({ kind: 'directory', path: 'emoji/规则表情', name: '规则表情' });
+  const dRuleFile = deco({ kind: 'file', path: 'emoji/规则表情.md', name: '规则表情.md' });
+  check('名称规则可用 emoji（文件夹与文件都命中）',
+    !!dRuleDir && !!dRuleFile && dRuleDir.icon === dRuleFile.icon &&
+    dRuleDir.icon.indexOf('<text ') === 0 && dRuleDir.icon.indexOf('😀') >= 0,
+    JSON.stringify([!!dRuleDir, !!dRuleFile]));
+  await setIcon('folder', 'emoji/r1', 'emoji:🚀');
+  await setIcon('folder', 'emoji/r2', 'emoji:😀');
+  const recNow = store.config.recent || [];
+  check('emoji 进最近使用且去重置顶',
+    recNow[0] === 'emoji:😀' && recNow.indexOf('emoji:🚀') >= 0 &&
+    recNow.filter((x) => x === 'emoji:😀').length === 1 && recNow.length <= 12,
+    JSON.stringify(recNow.slice(0, 5)));
 
   /* 输出 */
   console.log('');
